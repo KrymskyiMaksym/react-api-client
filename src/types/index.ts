@@ -163,9 +163,9 @@ export type UsePaginateOptions<T, TData = unknown[], TSelected = TData> = {
    *
    * @example `(client) => client.id`
    */
-  getItemKey?: (item: TData extends Array<infer U> ? U : unknown) =>
-    | string
-    | number;
+  getItemKey?: (
+    item: TData extends Array<infer U> ? U : unknown,
+  ) => string | number;
   onSuccess?: (data: T) => void;
   onError?: (error: Error) => void;
 };
@@ -275,7 +275,108 @@ export interface IHttpClient {
       signal?: AbortSignal;
     },
   ): Promise<T>;
+  /**
+   * Открывает поток Server-Sent Events (GET). Необязательный: без него
+   * `apiStream` сразу отдаёт ошибку. Готовая реализация — `xhrStream()`;
+   * клиент только добавляет базовый URL и заголовки авторизации.
+   */
+  stream?(url: string, options: StreamRequestOptions): void;
 }
+
+/** Ошибка транспорта потока: HTTP-статус (0 — сеть) и сырое тело. */
+export type StreamTransportError = {
+  status: number;
+  body?: string;
+};
+
+/** Что транспорт получает от `apiStream` для одного соединения. */
+export type StreamRequestOptions = {
+  /** Дополнительные заголовки, напр. `Last-Event-ID` при переподключении. */
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
+  /** Соединение открыто, сервер ответил 2xx. */
+  onOpen?: (status: number) => void;
+  /** Новый кусок текста тела (любой длины, строки могут рваться). */
+  onChunk: (text: string) => void;
+  /** HTTP ≥ 400 или сеть (status 0). После него — ничего. */
+  onError: (error: StreamTransportError) => void;
+  /** Сервер закрыл поток штатно. После него — ничего. */
+  onComplete: () => void;
+};
+
+/** Событие потока после разбора SSE. */
+export type StreamEvent<TData = unknown> = {
+  /** `id:` события — с него продолжается поток после обрыва. */
+  id?: string;
+  /** `event:`, типово `'message'`. */
+  event: string;
+  /** `data:`, разобранное как JSON; если не JSON — строка как есть. */
+  data: TData;
+};
+
+export type StreamStatus =
+  'idle' | 'connecting' | 'open' | 'reconnecting' | 'done' | 'error' | 'closed';
+
+/** Настройки `apiStream` — общие для всех подписок на endpoint. */
+export type ApiStreamOptions<TData, RequestParamsType> = {
+  /** Последнее событие потока: после него соединение закрывается, статус — `done`. */
+  isFinal?: (event: StreamEvent<TData>) => boolean;
+  /**
+   * Положить финальное событие в кэш — тогда обычный `useFetch` того же
+   * ресурсу одразу бачить результат.
+   */
+  cacheTo?: {
+    key: (params: RequestParamsType) => readonly unknown[];
+    data: (event: StreamEvent<TData>) => unknown;
+  };
+  /** Пауза перед переподключением по номеру попытки (с 1), мс. По умолчанию 1000, 2000, 5000… */
+  retryDelay?: (attempt: number) => number;
+  /** Сколько раз подряд переподключаться. По умолчанию 5. */
+  maxRetries?: number;
+};
+
+export type StreamHandlers<TData> = {
+  onOpen?: () => void;
+  onEvent?: (event: StreamEvent<TData>) => void;
+  /** Пришло финальное событие (`isFinal`). */
+  onDone?: (event: StreamEvent<TData>) => void;
+  /** Окончательная ошибка: переподключения исчерпаны или HTTP 4xx. */
+  onError?: (error: import('../errors').ApiError) => void;
+  onStatusChange?: (status: StreamStatus) => void;
+};
+
+export type UseStreamOptions<TData> = {
+  /** По умолчанию true. false — соединение не открывается (или закрывается). */
+  enabled?: boolean;
+  onEvent?: (event: StreamEvent<TData>) => void;
+  onDone?: (event: StreamEvent<TData>) => void;
+  onError?: (error: import('../errors').ApiError) => void;
+};
+
+export type UseStreamResult<TData> = {
+  /** Все события с момента открытия (без дублей после переподключения). */
+  events: StreamEvent<TData>[];
+  /** Последнее событие. */
+  last: StreamEvent<TData> | undefined;
+  status: StreamStatus;
+  error: import('../errors').ApiError | null;
+  /** Закрыть соединение; статус — `closed`. */
+  close: () => void;
+  /** Открыть заново (напр. после `error`). */
+  reconnect: () => void;
+};
+
+export type ApiStreamReturn<TData, RequestParamsType> = {
+  /** Подписка вне React. Возвращает функцию закрытия. */
+  subscribe: (
+    params: RequestParamsType,
+    handlers: StreamHandlers<TData>,
+  ) => () => void;
+  useStream: (
+    params: RequestParamsType,
+    options?: UseStreamOptions<TData>,
+  ) => UseStreamResult<TData>;
+};
 
 /**
  * Колбэки для логирования / отладки. Все опциональны.

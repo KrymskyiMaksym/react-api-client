@@ -1,9 +1,17 @@
 import { executeRequest } from './utils';
 
-import { createUseFetch, createUseMutation, createUsePaginate } from './hooks';
+import {
+  createUseFetch,
+  createUseMutation,
+  createUsePaginate,
+  createUseStream,
+} from './hooks';
+import { openStream } from './stream/open-stream';
 
 import type {
   ApiClientReturn,
+  ApiStreamOptions,
+  ApiStreamReturn,
   ApiMutationReturn,
   ApiPaginateReturn,
   RequestConfig,
@@ -137,8 +145,40 @@ function apiPaginate<
   return { usePaginate };
 }
 
+/**
+ * Поток Server-Sent Events (GET): события в реальном времени, переподключение
+ * с `Last-Event-ID`, финальное событие — в кэш.
+ *
+ * Нужен `httpClient.stream` (готовая реализация — {@link xhrStream}).
+ *
+ * @example
+ * const answerStream = apiStream<AssistantEvent, { id: number }>(
+ *   ({ id }) => `/assistant/messages/${id}/stream`,
+ *   {
+ *     isFinal: e => e.event === 'answer' || e.event === 'failed',
+ *     cacheTo: { key: p => ['__endpoint__', '/assistant/messages', p], data: e => e.data },
+ *   },
+ * );
+ * const { events, last, status } = answerStream.useStream({ id });
+ */
+function apiStream<TData = unknown, RequestParamsType = void>(
+  endpoint: string | ((arg0: RequestParamsType) => string),
+  options: ApiStreamOptions<TData, RequestParamsType> = {},
+): ApiStreamReturn<TData, RequestParamsType> {
+  return {
+    subscribe: (params, handlers) =>
+      openStream(endpoint, params, options, handlers),
+    useStream: createUseStream<TData, RequestParamsType>(endpoint, options),
+  };
+}
+
 export default apiClient;
-export { apiMutation, apiPaginate };
+export { apiMutation, apiPaginate, apiStream };
+
+// Потоки SSE
+export { xhrStream } from './stream/xhr-stream';
+export { SseParser } from './stream/sse-parser';
+export type { SseMessage } from './stream/sse-parser';
 
 // Export configuration
 export { configureApiClient, getConfig, isConfigured } from './config';
@@ -211,4 +251,13 @@ export type {
   ApiClientConfig,
   ApiClientLogger,
   IHttpClient,
+  ApiStreamOptions,
+  ApiStreamReturn,
+  StreamEvent,
+  StreamHandlers,
+  StreamRequestOptions,
+  StreamStatus,
+  StreamTransportError,
+  UseStreamOptions,
+  UseStreamResult,
 } from './types';

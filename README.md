@@ -311,6 +311,61 @@ const httpClient = {
 };
 ```
 
+## Streaming (SSE)
+
+`apiStream` читает поток Server-Sent Events: шаги долгой операции в
+реальном времени, финальный результат — в кэш.
+
+```ts
+import { apiStream } from '@krymskyimaksym/react-api-client';
+
+type AssistantEvent = { text?: string; answer?: Answer };
+
+const answerStream = apiStream<AssistantEvent, { id: number }>(
+  ({ id }) => `/assistant/messages/${id}/stream`,
+  {
+    isFinal: e => e.event === 'answer' || e.event === 'failed',
+    cacheTo: { key: p => ['assistant', 'message', p.id], data: e => e.data },
+  },
+);
+
+function Answer({ id }: { id: number }) {
+  const { events, last, status, error, close, reconnect } =
+    answerStream.useStream({ id });
+  // status: idle | connecting | open | reconnecting | done | error | closed
+}
+
+// Вне React
+const stop = answerStream.subscribe({ id: 1 }, { onEvent, onDone, onError });
+```
+
+- **Переподключение.** Обрыв сети, 408/429/5xx или закрытие потока до
+  `isFinal` → новая попытка с `Last-Event-ID` (паузы 1 → 2 → 5 с, до 5
+  попыток; `retry:` сервера важнее). Настраивается `retryDelay` /
+  `maxRetries`. Без `isFinal` штатный конец потока = `done`.
+- **Ошибки** — `ApiError` через `responseAdapter`; 401 вызывает
+  `onUnauthorized`; прочие 4xx не повторяются.
+- **Транспорт.** Нужен `httpClient.stream`. Готовый — `xhrStream()`
+  (React Native и браузер; обычный `fetch` в RN не читает тело по частям):
+
+```ts
+import {
+  xhrStream,
+  type IHttpClient,
+  type StreamRequestOptions,
+} from '@krymskyimaksym/react-api-client';
+
+class HttpClient implements IHttpClient {
+  // get, request …
+  stream(url: string, options: StreamRequestOptions) {
+    xhrStream(this.baseURL + url, {
+      ...options,
+      headers: { ...this.authHeaders(), ...options.headers },
+    });
+  }
+}
+```
+
 ## Pagination modes
 
 `usePaginate` поддерживает два режима через опцию `mode`:
