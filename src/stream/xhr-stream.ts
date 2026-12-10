@@ -45,11 +45,11 @@ export function withQuery(
  *     ...options,
  *     headers: { ...authHeaders, ...options.headers },
  *   });
+ * }
+ * ```
  *
  * `options.params` xhrStream сериализует сам ({@link withQuery}). Если у
  * клиента своя схема query — собери URL сам и передай `params: undefined`.
- * }
- * ```
  */
 export function xhrStream(url: string, options: StreamRequestOptions): void {
   const {
@@ -99,6 +99,8 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
     xhr.setRequestHeader(name, value);
   }
 
+  // Обработчик readystatechange обязателен до send(): без него React Native
+  // не шлёт промежуточные куски тела, только весь ответ в конце.
   xhr.onreadystatechange = () => {
     if (finished) return;
 
@@ -107,18 +109,20 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
       if (ok()) onOpen?.(xhr.status, xhr.getResponseHeader('Content-Type'));
     }
 
-    if (xhr.readyState >= 3 && ok()) flush();
+    // Только LOADING. На DONE не читаем: при сетевой ошибке React Native
+    // подменяет responseText текстом ошибки, ставит readyState 4 со
+    // статусом 200 и лишь затем шлёт `error`. Конец определяем по
+    // load / error / timeout.
+    if (xhr.readyState === 3 && ok()) flush();
+  };
 
-    if (xhr.readyState === 4) {
-      // status 0 при readyState 4 — оборвалась сеть; это `onerror`.
-      if (xhr.status === 0) return;
-      if (!finish()) return;
-      if (ok()) {
-        flush();
-        onComplete();
-      } else {
-        onError({ status: xhr.status, body: xhr.responseText ?? '' });
-      }
+  xhr.onload = () => {
+    if (!finish()) return;
+    if (ok()) {
+      flush();
+      onComplete();
+    } else {
+      onError({ status: xhr.status, body: xhr.responseText ?? '' });
     }
   };
 

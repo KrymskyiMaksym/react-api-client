@@ -13,7 +13,9 @@ import type {
 } from '../types';
 
 const DEFAULT_MAX_RETRIES = 5;
-const DEFAULT_MAX_BYTES = 1024 * 1024;
+const DEFAULT_MAX_CHARS = 1024 * 1024;
+/** Сколько id помнить, чтобы не отдать событие повторно после переподключения. */
+const SEEN_IDS_LIMIT = 1000;
 
 /** 1 с, 2 с, дальше по 5 с. */
 export const defaultRetryDelay = (attempt: number): number =>
@@ -109,14 +111,17 @@ export function openStream<TData, RequestParamsType>(
     cacheTo,
     retryDelay = defaultRetryDelay,
     maxRetries = DEFAULT_MAX_RETRIES,
-    maxBytes = DEFAULT_MAX_BYTES,
+    maxChars = DEFAULT_MAX_CHARS,
     idleTimeout,
   } = options;
 
   const url = buildEndpoint(endpoint, params);
-  // Как executeRequest для GET: params уходят в query-строку.
+  // Строковый endpoint — params в query, как у GET. Функция endpoint уже
+  // вложила их в путь: дублировать в query (`/x/5?id=5`) незачем.
   const query =
-    params !== null && typeof params === 'object'
+    typeof endpoint === 'string' &&
+    params !== null &&
+    typeof params === 'object'
       ? (params as Record<string, unknown>)
       : undefined;
 
@@ -127,6 +132,38 @@ export function openStream<TData, RequestParamsType>(
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  // id уже отданных событий: сервер, который не умеет продолжать с
+  // Last-Event-ID и шлёт всё сначала, не задвоит события у потребителя.
+  const seenIds = new Set<string>();
+
+  const remember = (id: string): void => {
+    seenIds.add(id);
+    if (seenIds.size > SEEN_IDS_LIMIT) {
+      const oldest = seenIds.values().next().value;
+      if (oldest !== undefined) seenIds.delete(oldest);
+    }
+  };
+
+  /** Код потребителя: исключение = «нет», о нём сообщаем, поток живёт. */
+  const checkFinal = (event: StreamEvent<TData>): boolean => {
+    if (!isFinal) return false;
+    try {
+      return isFinal(event);
+    } catch (error) {
+      reportError(error);
+      return false;
+    }
+  };
+
+  const delayFor = (n: number): number => {
+    if (parser.retry !== undefined) return parser.retry;
+    try {
+      return retryDelay(n);
+    } catch (error) {
+      reportError(error);
+      return defaultRetryDelay(n);
+    }
+  };
 
   const setStatus = (status: StreamStatus): void => {
     safely(() => handlers.onStatusChange?.(status));
@@ -169,13 +206,10 @@ export function openStream<TData, RequestParamsType>(
       return;
     }
     setStatus('reconnecting');
-    timer = setTimeout(
-      () => {
-        timer = null;
-        connect();
-      },
-      parser.retry ?? retryDelay(attempt),
-    );
+    timer = setTimeout(() => {
+      timer = null;
+      connect();
+    }, delayFor(attempt));
   };
 
   const finish = (event: StreamEvent<TData>): void => {
@@ -189,7 +223,7 @@ export function openStream<TData, RequestParamsType>(
     safely(() => handlers.onDone?.(event));
   };
 
-  /** silent — плановое переоткрытие по maxBytes: статус и onOpen не дёргаем. */
+  /** silent — плановое переоткрытие по maxChars: статус и onOpen не дёргаем. */
   const connect = (silent = false): void => {
     if (stopped) return;
 
@@ -211,9 +245,41 @@ export function openStream<TData, RequestParamsType>(
     // При повторе статус `reconnecting` уже выставил scheduleRetry.
     if (attempt === 0 && !silent) setStatus('connecting');
 
-    let bytes = 0;
+    let chars = 0;
     let noContent = false;
     const isCurrent = (): boolean => !stopped && controller === current;
+
+    /**
+     * Отдаёт события потребителю. false — поток остановлен (финал, close()
+     * в onEvent) и дальше ничего делать не надо.
+     */
+    const deliver = (messages: SseMessage[]): boolean => {
+      for (const message of messages) {
+        if (!isCurrent()) return false;
+        const event = toEvent<TData>(message);
+
+        // Повтором считаем только событие со своим `id:` — унаследованный
+        // id у события без `id:` ничего не говорит.
+        if (message.hasOwnId && event.id !== undefined) {
+          // Повтор после переподключения — уже отдан, пропускаем.
+          if (seenIds.has(event.id)) continue;
+          remember(event.id);
+        }
+        // Новое событие — поток продвинулся, счётчик попыток с нуля. Повторы
+        // его не сбрасывают: иначе сервер, что шлёт одно и то же и рвёт
+        // соединение, держал бы клиент в вечных переподключениях.
+        attempt = 0;
+
+        safely(() => handlers.onEvent?.(event));
+        // Потребитель мог закрыть поток прямо в onEvent.
+        if (!isCurrent()) return false;
+        if (checkFinal(event)) {
+          finish(event);
+          return false;
+        }
+      }
+      return isCurrent();
+    };
 
     // Тишина дольше idleTimeout — соединение считаем мёртвым: мобильная сеть
     // умеет оборвать TCP так, что ни ошибки, ни конца потока клиент не увидит.
@@ -271,26 +337,20 @@ export function openStream<TData, RequestParamsType>(
         onChunk: text => {
           if (!isCurrent() || noContent) return;
           touch();
-          bytes += text.length;
+          chars += text.length;
 
-          for (const message of parser.push(text)) {
-            if (!isCurrent()) return;
-            // Событие дошло — соединение живо, счётчик попыток с нуля.
-            attempt = 0;
-            const event = toEvent<TData>(message);
-            safely(() => handlers.onEvent?.(event));
-            // Потребитель мог закрыть поток прямо в onEvent.
-            if (!isCurrent()) return;
-            if (isFinal?.(event)) {
-              finish(event);
-              return;
-            }
-          }
+          if (!deliver(parser.push(text))) return;
 
-          // Тело соединения копится в транспорте — переоткрываем с
-          // Last-Event-ID, пока память не выросла. Недочитанное событие
-          // сервер пришлёт заново: id фиксируется только после него.
-          if (bytes >= maxBytes) {
+          // Тело соединения копится в транспорте — переоткрываем, пока
+          // память не выросла. Только если сервер умеет продолжать (есть
+          // id) и событие дочитано: иначе он прислал бы всё заново, а
+          // событие больше лимита не дочиталось бы никогда.
+          if (
+            chars >= maxChars &&
+            parser.lastEventId !== undefined &&
+            parser.lastEventId !== '' &&
+            !parser.hasPending()
+          ) {
             drop();
             connect(true);
           }
@@ -315,8 +375,22 @@ export function openStream<TData, RequestParamsType>(
         },
         onComplete: () => {
           if (!isCurrent()) return;
+          // Хвостовой `\r` уже точно конец строки — дочитываем.
+          if (!noContent && !deliver(parser.end())) return;
+
+          if (noContent && isFinal) {
+            // 204 до финального события: сервер больше ничего не пришлёт,
+            // а результата нет. Ошибка — пусть потребитель возьмёт его GET.
+            fail(
+              new ApiError({
+                message: 'Stream ended (204) before the final event',
+                status: 204,
+              }),
+            );
+            return;
+          }
           if (noContent || !isFinal) {
-            // 204 или поток без isFinal: штатный конец — это и есть конец.
+            // Поток без isFinal (или 204 без него): штатный конец и есть конец.
             stop();
             setStatus('done');
             return;

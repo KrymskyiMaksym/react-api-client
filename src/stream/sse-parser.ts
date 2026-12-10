@@ -10,6 +10,11 @@ export type SseMessage = {
   id?: string;
   /** `event:`; без него — `'message'`. */
   event: string;
+  /**
+   * В событии была своя строка `id:`. Без неё `id` унаследован от
+   * предыдущего события и повтором его считать нельзя.
+   */
+  hasOwnId: boolean;
   /** Строки `data:`, склеенные через `\n`. */
   data: string;
 };
@@ -43,6 +48,11 @@ export class SseParser {
   private event = '';
   /** «Last event ID buffer» спецификации: переживает события и переподключения. */
   private idBuffer: string | undefined;
+  /** В текущем событии встретилась строка `id:`. */
+  private idInEvent = false;
+
+  /** Начало соединения: первый символ может быть BOM, который надо срезать. */
+  private atStart = true;
 
   /**
    * Новое соединение: недочитанное событие выбрасывается (сервер пришлёт
@@ -53,28 +63,58 @@ export class SseParser {
     this.data = [];
     this.event = '';
     this.idBuffer = this.lastEventId;
+    this.idInEvent = false;
+    this.atStart = true;
   }
 
   push(chunk: string): SseMessage[] {
+    if (this.atStart && chunk !== '') {
+      this.atStart = false;
+      // Спецификация: BOM в начале потока срезается.
+      if (chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
+    }
     this.buffer += chunk;
-    const messages: SseMessage[] = [];
 
+    const messages: SseMessage[] = [];
+    const buffer = this.buffer;
+    const lineEnd = /\r\n|\r|\n/g;
+    let pos = 0;
+
+    // Идём по индексу и режем остаток один раз в конце: копировать весь
+    // буфер на каждой строке на Hermes квадратично.
     for (;;) {
-      const match = /\r\n|\r|\n/.exec(this.buffer);
+      lineEnd.lastIndex = pos;
+      const match = lineEnd.exec(buffer);
       if (match === null) break;
 
       // `\r` в самом конце буфера может быть первой половиной `\r\n` —
-      // ждём следующий кусок, иначе получилась бы лишняя пустая строка.
-      if (match[0] === '\r' && match.index === this.buffer.length - 1) break;
+      // ждём следующий кусок (или end()), иначе вышла бы лишняя пустая строка.
+      if (match[0] === '\r' && match.index === buffer.length - 1) break;
 
-      const line = this.buffer.slice(0, match.index);
-      this.buffer = this.buffer.slice(match.index + match[0].length);
-
-      const message = this.processLine(line);
+      const message = this.processLine(buffer.slice(pos, match.index));
+      pos = match.index + match[0].length;
       if (message !== null) messages.push(message);
     }
 
+    this.buffer = pos === 0 ? buffer : buffer.slice(pos);
     return messages;
+  }
+
+  /** Есть недочитанное событие или строка. */
+  hasPending(): boolean {
+    return this.buffer !== '' || this.data.length > 0 || this.event !== '';
+  }
+
+  /**
+   * Соединение закрыто: хвостовой `\r` уже точно конец строки. Событие
+   * без завершающей пустой строки по спецификации отбрасывается.
+   */
+  end(): SseMessage[] {
+    if (!this.buffer.endsWith('\r')) return [];
+    const line = this.buffer.slice(0, -1);
+    this.buffer = '';
+    const message = this.processLine(line);
+    return message === null ? [] : [message];
   }
 
   private processLine(line: string): SseMessage | null {
@@ -95,7 +135,10 @@ export class SseParser {
         break;
       case 'id':
         // Спецификация игнорирует id с NULL-символом.
-        if (!value.includes('\u0000')) this.idBuffer = value;
+        if (!value.includes('\u0000')) {
+          this.idBuffer = value;
+          this.idInEvent = true;
+        }
         break;
       case 'retry':
         if (/^\d+$/.test(value)) this.retry = Number(value);
@@ -115,6 +158,7 @@ export class SseParser {
     const message: SseMessage = {
       event: this.event === '' ? 'message' : this.event,
       data: this.data.join('\n'),
+      hasOwnId: this.idInEvent,
     };
     if (this.lastEventId !== undefined && this.lastEventId !== '') {
       message.id = this.lastEventId;
@@ -122,6 +166,7 @@ export class SseParser {
 
     this.data = [];
     this.event = '';
+    this.idInEvent = false;
 
     return hasData ? message : null;
   }

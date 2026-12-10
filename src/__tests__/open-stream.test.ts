@@ -467,12 +467,12 @@ describe('apiStream: исправления после ревью', () => {
     );
   });
 
-  it('204 — конец без переподключений', () => {
+  it('204 без isFinal — конец без переподключений', () => {
     const { httpClient, calls, last } = makeClient();
     configureApiClient({ httpClient });
 
     const statuses: StreamStatus[] = [];
-    apiStream('/s', { isFinal: () => false }).subscribe(undefined, {
+    apiStream('/s').subscribe(undefined, {
       onStatusChange: s => statuses.push(s),
     });
     last().options.onOpen?.(204, null);
@@ -481,6 +481,25 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(calls).toHaveLength(1);
     expect(statuses.at(-1)).toBe('done');
+  });
+
+  it('204 до финального события (isFinal) — ошибка без повторов', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    const onDone = vi.fn();
+    apiStream('/s', { isFinal: () => false }).subscribe(undefined, {
+      onError,
+      onDone,
+    });
+    last().options.onOpen?.(204, null);
+    last().options.onComplete();
+    vi.advanceTimersByTime(60_000);
+
+    expect(calls).toHaveLength(1);
+    expect(onDone).not.toHaveBeenCalled();
+    expect((onError.mock.calls[0]![0] as ApiError).status).toBe(204);
   });
 
   it('200 с JSON вместо потока — ошибка без повторов', () => {
@@ -499,7 +518,7 @@ describe('apiStream: исправления после ревью', () => {
     expect(last().options.signal?.aborted).toBe(true);
   });
 
-  it('params уходят в транспорт как query — и для строкового endpoint', () => {
+  it('params строкового endpoint уходят в транспорт как query', () => {
     const { httpClient, last } = makeClient();
     configureApiClient({ httpClient });
 
@@ -529,13 +548,13 @@ describe('apiStream: исправления после ревью', () => {
     vi.unstubAllGlobals();
   });
 
-  it('maxBytes — тихое переоткрытие с Last-Event-ID, статус не дёргается', () => {
+  it('maxChars — тихое переоткрытие с Last-Event-ID, статус не дёргается', () => {
     const { httpClient, calls, last } = makeClient();
     configureApiClient({ httpClient });
 
     const statuses: StreamStatus[] = [];
     const onOpen = vi.fn();
-    apiStream('/s', { isFinal: () => false, maxBytes: 30 }).subscribe(
+    apiStream('/s', { isFinal: () => false, maxChars: 30 }).subscribe(
       undefined,
       { onStatusChange: s => statuses.push(s), onOpen },
     );
@@ -563,5 +582,144 @@ describe('apiStream: исправления после ревью', () => {
     vi.advanceTimersByTime(1010);
 
     expect(calls).toHaveLength(2);
+  });
+
+  it('функция endpoint: params в путь, в query не дублируются', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream<unknown, { id: number }>(({ id }) => `/m/${id}/stream`).subscribe(
+      { id: 5 },
+      {},
+    );
+
+    expect(last().url).toBe('/m/5/stream');
+    expect(last().options.params).toBeUndefined();
+  });
+
+  it('maxChars без id — не переоткрывает (сервер прислал бы всё заново)', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', { isFinal: () => false, maxChars: 10 }).subscribe(
+      undefined,
+      {},
+    );
+    last().options.onChunk('data: aaaaaaaaaaaaaaaa\n\n');
+
+    expect(calls).toHaveLength(1);
+  });
+
+  it('maxChars посреди события — ждёт его конца', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const events: StreamEvent[] = [];
+    apiStream('/s', { isFinal: () => false, maxChars: 10 }).subscribe(
+      undefined,
+      { onEvent: e => events.push(e) },
+    );
+    last().options.onChunk('id: 1\ndata: a\n\nid: 2\ndata: bbbbbbbbbb');
+    expect(calls).toHaveLength(1);
+
+    last().options.onChunk('bb\n\n');
+    expect(events.map(e => e.id)).toEqual(['1', '2']);
+    expect(calls).toHaveLength(2);
+    expect(last().options.headers).toEqual({ 'Last-Event-ID': '2' });
+  });
+
+  it('сервер без поддержки Last-Event-ID: повторы не задваиваются', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const events: StreamEvent[] = [];
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onEvent: e => events.push(e) },
+    );
+    last().options.onChunk('id: 1\ndata: a\n\nid: 2\ndata: b\n\n');
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(10);
+    // Сервер начал сначала.
+    last().options.onChunk(
+      'id: 1\ndata: a\n\nid: 2\ndata: b\n\nid: 3\ndata: c\n\n',
+    );
+
+    expect(events.map(e => e.id)).toEqual(['1', '2', '3']);
+  });
+
+  it('повтор одного и того же события не сбрасывает счётчик попыток', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/s', {
+      isFinal: () => false,
+      maxRetries: 2,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onChunk('id: 7\ndata: same\n\n');
+      last().options.onError({ status: 503 });
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(calls).toHaveLength(3);
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('isFinal бросает — событие не финальное, поток живёт', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    const reportError = vi.fn();
+    vi.stubGlobal('reportError', reportError);
+
+    const events: StreamEvent[] = [];
+    const onDone = vi.fn();
+    apiStream<{ type: string } | string>('/s', {
+      isFinal: e => (e.data as { type: string }).type.startsWith('done'),
+    }).subscribe(undefined, { onEvent: e => events.push(e), onDone });
+    last().options.onChunk('data: {"x":1}\n\ndata: {"type":"done"}\n\n');
+
+    expect(reportError).toHaveBeenCalledTimes(1);
+    expect(events).toHaveLength(2);
+    expect(onDone).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('retryDelay бросает — стандартная пауза, а не вечный reconnecting', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+    vi.stubGlobal('reportError', vi.fn());
+
+    apiStream('/s', {
+      isFinal: () => false,
+      retryDelay: () => {
+        throw new Error('bad');
+      },
+    }).subscribe(undefined, {});
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(1000);
+
+    expect(calls).toHaveLength(2);
+    vi.unstubAllGlobals();
+  });
+
+  it('хвостовой \\r дочитывается при закрытии соединения', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onDone = vi.fn();
+    apiStream('/s', { isFinal: e => e.event === 'answer' }).subscribe(
+      undefined,
+      { onDone },
+    );
+    last().options.onChunk('event: answer\rdata: ok\r\r');
+    expect(onDone).not.toHaveBeenCalled();
+    last().options.onComplete();
+
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
   });
 });

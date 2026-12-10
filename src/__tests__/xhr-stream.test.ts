@@ -17,6 +17,7 @@ class FakeXhr {
   onreadystatechange: (() => void) | null = null;
   onerror: (() => void) | null = null;
   ontimeout: (() => void) | null = null;
+  onload: (() => void) | null = null;
 
   constructor() {
     FakeXhr.last = this;
@@ -57,6 +58,15 @@ class FakeXhr {
   end() {
     this.readyState = 4;
     this.onreadystatechange?.();
+    this.onload?.();
+  }
+
+  /** Как React Native при сетевой ошибке: текст ошибки, DONE со статусом 200, потом error. */
+  failLikeReactNative(message: string) {
+    this.responseText = message;
+    this.readyState = 4;
+    this.onreadystatechange?.();
+    this.onerror?.();
   }
 }
 
@@ -136,7 +146,8 @@ describe('xhrStream', () => {
     const { xhr, handlers } = open();
     xhr.respond(200);
     xhr.status = 0;
-    xhr.end();
+    xhr.readyState = 4;
+    xhr.onreadystatechange?.();
     xhr.onerror?.();
 
     expect(handlers.onError).toHaveBeenCalledTimes(1);
@@ -169,5 +180,16 @@ describe('xhrStream', () => {
     expect(FakeXhr.last.url).toBe(
       'https://api.test/s?x=1&order=5&tags%5B%5D=a&tags%5B%5D=b%20c',
     );
+  });
+
+  it('React Native: ошибка на DONE со статусом 200 — onError, текст ошибки не в парсер', () => {
+    const { xhr, handlers } = open();
+    xhr.respond(200);
+    xhr.receive('data: a\n\n');
+    xhr.failLikeReactNative('The network connection was lost.');
+
+    expect(handlers.onChunk.mock.calls.map(c => c[0])).toEqual(['data: a\n\n']);
+    expect(handlers.onComplete).not.toHaveBeenCalled();
+    expect(handlers.onError).toHaveBeenCalledWith({ status: 0 });
   });
 });
