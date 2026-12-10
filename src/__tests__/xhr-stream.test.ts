@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { xhrStream } from '../stream/xhr-stream';
+
+/** Минимальный XMLHttpRequest, которым тест управляет вручную. */
+class FakeXhr {
+  static last: FakeXhr;
+
+  readyState = 0;
+  status = 0;
+  responseText = '';
+  method = '';
+  url = '';
+  headers: Record<string, string> = {};
+  aborted = false;
+  onreadystatechange: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  ontimeout: (() => void) | null = null;
+
+  constructor() {
+    FakeXhr.last = this;
+  }
+
+  open(method: string, url: string) {
+    this.method = method;
+    this.url = url;
+    this.readyState = 1;
+  }
+
+  setRequestHeader(name: string, value: string) {
+    this.headers[name] = value;
+  }
+
+  send() {}
+
+  abort() {
+    this.aborted = true;
+  }
+
+  respond(status: number) {
+    this.status = status;
+    this.readyState = 2;
+    this.onreadystatechange?.();
+  }
+
+  receive(text: string) {
+    this.responseText += text;
+    this.readyState = 3;
+    this.onreadystatechange?.();
+  }
+
+  end() {
+    this.readyState = 4;
+    this.onreadystatechange?.();
+  }
+}
+
+describe('xhrStream', () => {
+  const original = globalThis.XMLHttpRequest;
+
+  beforeEach(() => {
+    globalThis.XMLHttpRequest = FakeXhr as unknown as typeof XMLHttpRequest;
+  });
+
+  afterEach(() => {
+    globalThis.XMLHttpRequest = original;
+  });
+
+  function open(headers: Record<string, string> = {}) {
+    const handlers = {
+      onOpen: vi.fn(),
+      onChunk: vi.fn(),
+      onError: vi.fn(),
+      onComplete: vi.fn(),
+    };
+    const controller = new AbortController();
+    xhrStream('https://api.test/s', {
+      headers,
+      signal: controller.signal,
+      ...handlers,
+    });
+    return { xhr: FakeXhr.last, handlers, controller };
+  }
+
+  it('шлёт GET с Accept: text/event-stream и заголовками клиента', () => {
+    const { xhr } = open({ Authorization: 'Bearer t', 'Last-Event-ID': '3' });
+
+    expect(xhr.method).toBe('GET');
+    expect(xhr.url).toBe('https://api.test/s');
+    expect(xhr.headers).toMatchObject({
+      Accept: 'text/event-stream',
+      Authorization: 'Bearer t',
+      'Last-Event-ID': '3',
+    });
+  });
+
+  it('отдаёт только новый хвост текста при каждом прогрессе', () => {
+    const { xhr, handlers } = open();
+    xhr.respond(200);
+    xhr.receive('data: a\n');
+    xhr.receive('\ndata: b\n\n');
+    xhr.end();
+
+    expect(handlers.onOpen).toHaveBeenCalledWith(200);
+    expect(handlers.onChunk.mock.calls.map(c => c[0])).toEqual([
+      'data: a\n',
+      '\ndata: b\n\n',
+    ]);
+    expect(handlers.onComplete).toHaveBeenCalledTimes(1);
+    expect(handlers.onError).not.toHaveBeenCalled();
+  });
+
+  it('HTTP ошибка — onError со статусом и телом, без onOpen', () => {
+    const { xhr, handlers } = open();
+    xhr.respond(404);
+    xhr.receive('{"message":"nope"}');
+    xhr.end();
+
+    expect(handlers.onOpen).not.toHaveBeenCalled();
+    expect(handlers.onChunk).not.toHaveBeenCalled();
+    expect(handlers.onError).toHaveBeenCalledWith({
+      status: 404,
+      body: '{"message":"nope"}',
+    });
+  });
+
+  it('обрыв сети — onError со статусом 0, один раз', () => {
+    const { xhr, handlers } = open();
+    xhr.respond(200);
+    xhr.status = 0;
+    xhr.end();
+    xhr.onerror?.();
+
+    expect(handlers.onError).toHaveBeenCalledTimes(1);
+    expect(handlers.onError).toHaveBeenCalledWith({ status: 0 });
+    expect(handlers.onComplete).not.toHaveBeenCalled();
+  });
+
+  it('abort через signal отменяет XHR и глушит колбэки', () => {
+    const { xhr, handlers, controller } = open();
+    xhr.respond(200);
+    controller.abort();
+    xhr.receive('data: late\n\n');
+    xhr.end();
+
+    expect(xhr.aborted).toBe(true);
+    expect(handlers.onChunk).not.toHaveBeenCalled();
+    expect(handlers.onComplete).not.toHaveBeenCalled();
+  });
+});

@@ -4,6 +4,38 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [Semantic Versioning](https://semver.org/lang/ru/).
 
+## [2.3.0]
+
+Потоки Server-Sent Events: `apiStream`. Только добавления, обратно-совместимо.
+
+### Added
+- `apiStream<TData, Params>(endpoint, options)` → `{ subscribe, useStream }`.
+  События в реальном времени (`StreamEvent`: `id`, `event`, `data` — JSON
+  разбирается сам), статус (`connecting` → `open` → `done` / `error` /
+  `closed`, при обрыве — `reconnecting`).
+- Переподключение с `Last-Event-ID` при обрыве сети, 408/429/5xx и при
+  закрытии потока до финального события (`isFinal`). Паузы 1 → 2 → 5 с,
+  до 5 попыток подряд (`retryDelay`, `maxRetries`); `retry:` сервера
+  важнее. Событие сбрасывает счётчик попыток.
+- `idleTimeout` — сколько мс тишины (ни события, ни пинга) считать
+  соединение мёртвым и переподключаться. Мобильная сеть обрывает TCP
+  молча: без ошибки и без конца потока. По умолчанию выключено.
+- `cacheTo: { key, data }` — финальное событие пишется в кэш, обычный
+  `useFetch` того же ресурса сразу актуален.
+- Ошибки — как у остального клиента: `ApiError` через
+  `responseAdapter.toError`, 401 вызывает `onUnauthorized`, 4xx не
+  повторяются.
+- `IHttpClient.stream?(url, options)` — необязательный транспорт;
+  готовая реализация `xhrStream()` на XMLHttpRequest (React Native и
+  браузер, без зависимостей). Без `stream` поток сразу отдаёт понятную
+  ошибку.
+- `SseParser` — инкрементальный парсер SSE по спецификации
+  (`\n` / `\r\n` / `\r`, комментарии, многострочный `data`, `id`, `retry`).
+
+### Tests
+- +35 тестов: парсер, переподключение, ошибки, `xhrStream` на
+  подменённом XHR, хук `useStream`.
+
 ## [2.2.1]
 
 Фикс бага в `usePaginate()`: подписка на кэш не переподключалась при

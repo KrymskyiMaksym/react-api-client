@@ -1,6 +1,6 @@
 {
   "name": "@krymskyimaksym/react-api-client",
-  "version": "2.2.2",
+  "version": "2.3.0",
   "description": "A lightweight, type-safe API client for React and React Native with built-in hooks",
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
@@ -37,7 +37,10 @@
     "http",
     "rest",
     "pagination",
-    "mutation"
+    "mutation",
+    "sse",
+    "server-sent-events",
+    "streaming"
   ],
   "author": "Krymskyi Maksym <krimskiymaxim@gmail.com>",
   "license": "MIT",
