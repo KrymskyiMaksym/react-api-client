@@ -3,7 +3,10 @@
  * (https://html.spec.whatwg.org/multipage/server-sent-events.html).
  */
 export type SseMessage = {
-  /** lastEventId на момент сообщения (из `id:` этого или предыдущего). */
+  /**
+   * lastEventId на момент сообщения (из `id:` этого или предыдущего
+   * события). Пустой строки здесь не бывает — пустой `id:` сбрасывает id.
+   */
   id?: string;
   /** `event:`; без него — `'message'`. */
   event: string;
@@ -18,11 +21,19 @@ export type SseMessage = {
  *
  * Поведение по спецификации: конец строки — `\n`, `\r\n` или `\r`;
  * строки с `:` — комментарии (пинги сервера); событие отправляется, только
- * если в нём был хоть один `data:`; `id:` и `retry:` действуют и без
- * `data:` — их видно через {@link lastEventId} и {@link retry}.
+ * если в нём был хоть один `data:`.
+ *
+ * `id:` попадает в {@link lastEventId} лишь когда событие дочитано до
+ * пустой строки — иначе при обрыве посреди события `Last-Event-ID`
+ * указал бы на событие, которого клиент не получил, и сервер продолжил
+ * бы уже после него.
  */
 export class SseParser {
-  /** Последний `id:` — его шлют в `Last-Event-ID` при переподключении. */
+  /**
+   * Последний подтверждённый `id:` — его шлют в `Last-Event-ID` при
+   * переподключении. `''` — сервер сбросил id пустым `id:`: заголовок
+   * тогда не шлют.
+   */
   lastEventId: string | undefined;
   /** Последний `retry:` в миллисекундах. */
   retry: number | undefined;
@@ -30,6 +41,19 @@ export class SseParser {
   private buffer = '';
   private data: string[] = [];
   private event = '';
+  /** «Last event ID buffer» спецификации: переживает события и переподключения. */
+  private idBuffer: string | undefined;
+
+  /**
+   * Новое соединение: недочитанное событие выбрасывается (сервер пришлёт
+   * его заново после `Last-Event-ID`), а id и retry остаются.
+   */
+  reset(): void {
+    this.buffer = '';
+    this.data = [];
+    this.event = '';
+    this.idBuffer = this.lastEventId;
+  }
 
   push(chunk: string): SseMessage[] {
     this.buffer += chunk;
@@ -71,7 +95,7 @@ export class SseParser {
         break;
       case 'id':
         // Спецификация игнорирует id с NULL-символом.
-        if (!value.includes('\u0000')) this.lastEventId = value;
+        if (!value.includes('\u0000')) this.idBuffer = value;
         break;
       case 'retry':
         if (/^\d+$/.test(value)) this.retry = Number(value);
@@ -84,12 +108,17 @@ export class SseParser {
   }
 
   private dispatch(): SseMessage | null {
+    // По спецификации id фиксируется на пустой строке — даже без data.
+    this.lastEventId = this.idBuffer;
+
     const hasData = this.data.length > 0;
     const message: SseMessage = {
       event: this.event === '' ? 'message' : this.event,
       data: this.data.join('\n'),
     };
-    if (this.lastEventId !== undefined) message.id = this.lastEventId;
+    if (this.lastEventId !== undefined && this.lastEventId !== '') {
+      message.id = this.lastEventId;
+    }
 
     this.data = [];
     this.event = '';

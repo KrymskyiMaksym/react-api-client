@@ -9,6 +9,7 @@ class FakeXhr {
   readyState = 0;
   status = 0;
   responseText = '';
+  contentType: string | null = 'text/event-stream; charset=UTF-8';
   method = '';
   url = '';
   headers: Record<string, string> = {};
@@ -32,6 +33,10 @@ class FakeXhr {
   }
 
   send() {}
+
+  getResponseHeader(name: string) {
+    return name.toLowerCase() === 'content-type' ? this.contentType : null;
+  }
 
   abort() {
     this.aborted = true;
@@ -101,7 +106,10 @@ describe('xhrStream', () => {
     xhr.receive('\ndata: b\n\n');
     xhr.end();
 
-    expect(handlers.onOpen).toHaveBeenCalledWith(200);
+    expect(handlers.onOpen).toHaveBeenCalledWith(
+      200,
+      'text/event-stream; charset=UTF-8',
+    );
     expect(handlers.onChunk.mock.calls.map(c => c[0])).toEqual([
       'data: a\n',
       '\ndata: b\n\n',
@@ -146,5 +154,20 @@ describe('xhrStream', () => {
     expect(xhr.aborted).toBe(true);
     expect(handlers.onChunk).not.toHaveBeenCalled();
     expect(handlers.onComplete).not.toHaveBeenCalled();
+  });
+
+  it('params сериализуются в query', () => {
+    const handlers = {
+      onChunk: vi.fn(),
+      onError: vi.fn(),
+      onComplete: vi.fn(),
+    };
+    xhrStream('https://api.test/s?x=1', {
+      params: { order: 5, tags: ['a', 'b c'], skip: undefined, none: null },
+      ...handlers,
+    });
+    expect(FakeXhr.last.url).toBe(
+      'https://api.test/s?x=1&order=5&tags%5B%5D=a&tags%5B%5D=b%20c',
+    );
   });
 });

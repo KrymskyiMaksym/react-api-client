@@ -293,9 +293,17 @@ export type StreamTransportError = {
 export type StreamRequestOptions = {
   /** Дополнительные заголовки, напр. `Last-Event-ID` при переподключении. */
   headers?: Record<string, string>;
+  /**
+   * Query-параметры — как у `get()`: транспорт сериализует их тем же
+   * способом, что и обычные GET-запросы клиента.
+   */
+  params?: Record<string, unknown>;
   signal?: AbortSignal;
-  /** Соединение открыто, сервер ответил 2xx. */
-  onOpen?: (status: number) => void;
+  /**
+   * Соединение открыто, сервер ответил 2xx. `contentType` — заголовок
+   * ответа, если транспорт его знает: по нему отличают поток от JSON.
+   */
+  onOpen?: (status: number, contentType?: string | null) => void;
   /** Новый кусок текста тела (любой длины, строки могут рваться). */
   onChunk: (text: string) => void;
   /** HTTP ≥ 400 или сеть (status 0). После него — ничего. */
@@ -334,6 +342,12 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   /** Сколько раз подряд переподключаться. По умолчанию 5. */
   maxRetries?: number;
   /**
+   * После скольких байт одного соединения переподключиться (с
+   * `Last-Event-ID`, без паузы), чтобы тело потока не копилось в памяти
+   * транспорта бесконечно. По умолчанию 1 МБ; `Infinity` — выключено.
+   */
+  maxBytes?: number;
+  /**
    * Сколько мс без единого байта (включая пинги-комментарии) считать
    * соединение мёртвым и переподключаться. По умолчанию выключено.
    * Ставь в 2–3 раза больше интервала пингов сервера: мобильная сеть
@@ -355,13 +369,18 @@ export type StreamHandlers<TData> = {
 export type UseStreamOptions<TData> = {
   /** По умолчанию true. false — соединение не открывается (или закрывается). */
   enabled?: boolean;
+  /**
+   * Сколько последних событий держать в `events`. По умолчанию — все.
+   * Для бесконечных потоков ставь лимит; `0` — только `last`.
+   */
+  keepEvents?: number;
   onEvent?: (event: StreamEvent<TData>) => void;
   onDone?: (event: StreamEvent<TData>) => void;
   onError?: (error: import('../errors').ApiError) => void;
 };
 
 export type UseStreamResult<TData> = {
-  /** Все события с момента открытия (без дублей после переподключения). */
+  /** События с момента открытия (без дублей после переподключения), не больше `keepEvents`. */
   events: StreamEvent<TData>[];
   /** Последнее событие. */
   last: StreamEvent<TData> | undefined;

@@ -23,9 +23,10 @@ export function createUseStream<TData, RequestParamsType>(
     params: RequestParamsType,
     options: UseStreamOptions<TData> = {},
   ): UseStreamResult<TData> => {
-    const { enabled = true } = options;
+    const { enabled = true, keepEvents = Infinity } = options;
 
     const [events, setEvents] = useState<StreamEvent<TData>[]>([]);
+    const [last, setLast] = useState<StreamEvent<TData> | undefined>();
     const [status, setStatus] = useState<StreamStatus>('idle');
     const [error, setError] = useState<ApiError | null>(null);
     const [generation, setGeneration] = useState(0);
@@ -33,6 +34,8 @@ export function createUseStream<TData, RequestParamsType>(
     // Колбэки — в ref, чтобы новая стрелка в каждом рендере не переоткрывала поток.
     const callbacks = useRef(options);
     callbacks.current = options;
+    const keepRef = useRef(keepEvents);
+    keepRef.current = keepEvents;
 
     const closeRef = useRef<(() => void) | null>(null);
 
@@ -48,6 +51,7 @@ export function createUseStream<TData, RequestParamsType>(
       }
 
       setEvents([]);
+      setLast(undefined);
       setError(null);
 
       const close = openStream<TData, RequestParamsType>(
@@ -57,7 +61,15 @@ export function createUseStream<TData, RequestParamsType>(
         {
           onStatusChange: setStatus,
           onEvent: event => {
-            setEvents(prev => [...prev, event]);
+            setLast(event);
+            const keep = keepRef.current;
+            if (keep > 0) {
+              setEvents(prev =>
+                prev.length < keep
+                  ? [...prev, event]
+                  : [...prev.slice(prev.length - keep + 1), event],
+              );
+            }
             callbacks.current.onEvent?.(event);
           },
           onDone: event => callbacks.current.onDone?.(event),
@@ -88,7 +100,7 @@ export function createUseStream<TData, RequestParamsType>(
 
     return {
       events,
-      last: events[events.length - 1],
+      last,
       status,
       error,
       close,

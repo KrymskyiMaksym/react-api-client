@@ -1,6 +1,34 @@
 import type { StreamRequestOptions } from '../types';
 
 /**
+ * Простая сериализация query: скаляры как есть, массивы — `key[]=v`,
+ * `null` / `undefined` пропускаются. Если у клиента своя схема (как в его
+ * `get()`), пусть он сам соберёт URL и не передаёт `params` сюда.
+ */
+export function withQuery(
+  url: string,
+  params?: Record<string, unknown>,
+): string {
+  if (!params) return url;
+  const parts: string[] = [];
+  const add = (key: string, value: unknown): void => {
+    if (value === undefined || value === null) return;
+    const encoded =
+      typeof value === 'object' ? JSON.stringify(value) : String(value);
+    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(encoded)}`);
+  };
+  for (const [key, value] of Object.entries(params)) {
+    if (Array.isArray(value)) {
+      for (const item of value) add(`${key}[]`, item);
+    } else {
+      add(key, value);
+    }
+  }
+  if (parts.length === 0) return url;
+  return url + (url.includes('?') ? '&' : '?') + parts.join('&');
+}
+
+/**
  * Готовый транспорт потока на XMLHttpRequest — работает в React Native и в
  * браузере без зависимостей.
  *
@@ -17,12 +45,16 @@ import type { StreamRequestOptions } from '../types';
  *     ...options,
  *     headers: { ...authHeaders, ...options.headers },
  *   });
+ *
+ * `options.params` xhrStream сериализует сам ({@link withQuery}). Если у
+ * клиента своя схема query — собери URL сам и передай `params: undefined`.
  * }
  * ```
  */
 export function xhrStream(url: string, options: StreamRequestOptions): void {
   const {
     headers = {},
+    params,
     signal,
     onOpen,
     onChunk,
@@ -60,7 +92,7 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
 
   const ok = (): boolean => xhr.status >= 200 && xhr.status < 300;
 
-  xhr.open('GET', url, true);
+  xhr.open('GET', withQuery(url, params), true);
   xhr.setRequestHeader('Accept', 'text/event-stream');
   xhr.setRequestHeader('Cache-Control', 'no-cache');
   for (const [name, value] of Object.entries(headers)) {
@@ -72,7 +104,7 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
 
     if (xhr.readyState >= 2 && !opened) {
       opened = true;
-      if (ok()) onOpen?.(xhr.status);
+      if (ok()) onOpen?.(xhr.status, xhr.getResponseHeader('Content-Type'));
     }
 
     if (xhr.readyState >= 3 && ok()) flush();

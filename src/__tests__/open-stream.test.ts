@@ -189,7 +189,7 @@ describe('apiStream.subscribe', () => {
     expect(calls).toHaveLength(5);
   });
 
-  it('401 — onUnauthorized и без повторов', () => {
+  it('401 — onUnauthorized и без повторов', async () => {
     const { httpClient, calls, last } = makeClient();
     const onUnauthorized = vi.fn();
     configureApiClient({ httpClient, onUnauthorized });
@@ -201,6 +201,7 @@ describe('apiStream.subscribe', () => {
       body: '{"message":"Unauthenticated."}',
     });
     vi.advanceTimersByTime(10_000);
+    await Promise.resolve();
 
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(1);
@@ -313,5 +314,254 @@ describe('apiStream idleTimeout', () => {
     apiStream('/s', { isFinal: () => false }).subscribe(undefined, {});
     vi.advanceTimersByTime(600_000);
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe('apiStream: исправления после ревью', () => {
+  beforeEach(() => {
+    setQueryClient(new QueryClient());
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('обрыв посреди события: Last-Event-ID — последнего ДОЧИТАННОГО события', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', {
+      isFinal: e => e.event === 'answer',
+      retryDelay: () => 10,
+    }).subscribe(undefined, {});
+    last().options.onChunk('id: 4\ndata: a\n\n');
+    // Событие 5 пришло без завершающей пустой строки.
+    last().options.onChunk('id: 5\nevent: answer\ndata: {"x":1}\n');
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(10);
+
+    expect(last().options.headers).toEqual({ 'Last-Event-ID': '4' });
+  });
+
+  it('недочитанное событие старого соединения не склеивается с новым', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const events: StreamEvent[] = [];
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onEvent: e => events.push(e) },
+    );
+    last().options.onChunk('id: 1\ndata: a\n\ndata: broken');
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(10);
+    last().options.onChunk('data: b\n\n');
+
+    expect(events.map(e => e.data)).toEqual(['a', 'b']);
+    // id наследуется и после переподключения.
+    expect(events[1]?.id).toBe('1');
+  });
+
+  it('пустой id: сбрасывает — Last-Event-ID не шлётся', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      {},
+    );
+    last().options.onChunk('id: 3\ndata: a\n\nid:\ndata: b\n\n');
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(10);
+
+    expect(last().options.headers).toEqual({});
+  });
+
+  it('close() внутри onEvent — финал не обрабатывается', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const client = new QueryClient();
+    setQueryClient(client);
+    const onDone = vi.fn();
+    const statuses: StreamStatus[] = [];
+    let close = (): void => {};
+    close = apiStream('/s', {
+      isFinal: e => e.event === 'answer',
+      cacheTo: { key: () => ['k'], data: e => e.data },
+    }).subscribe(undefined, {
+      onEvent: () => close(),
+      onDone,
+      onStatusChange: s => statuses.push(s),
+    });
+    last().options.onChunk('event: answer\ndata: 1\n\n');
+
+    expect(onDone).not.toHaveBeenCalled();
+    expect(client.getQueryData(['k'])).toBeUndefined();
+    expect(statuses.at(-1)).toBe('closed');
+  });
+
+  it('исключение в onEvent не ломает поток', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    const reportError = vi.fn();
+    vi.stubGlobal('reportError', reportError);
+
+    const onDone = vi.fn();
+    apiStream('/s', { isFinal: e => e.event === 'answer' }).subscribe(
+      undefined,
+      {
+        onEvent: () => {
+          throw new Error('boom');
+        },
+        onDone,
+      },
+    );
+    last().options.onChunk('data: a\n\nevent: answer\ndata: b\n\n');
+
+    expect(reportError).toHaveBeenCalledTimes(2);
+    expect(onDone).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('исключение в cacheTo не мешает done и onDone', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    vi.stubGlobal('reportError', vi.fn());
+
+    const onDone = vi.fn();
+    const statuses: StreamStatus[] = [];
+    apiStream('/s', {
+      isFinal: () => true,
+      cacheTo: {
+        key: () => {
+          throw new Error('bad key');
+        },
+        data: e => e.data,
+      },
+    }).subscribe(undefined, { onDone, onStatusChange: s => statuses.push(s) });
+    last().options.onChunk('data: a\n\n');
+
+    expect(statuses.at(-1)).toBe('done');
+    expect(onDone).toHaveBeenCalledTimes(1);
+    vi.unstubAllGlobals();
+  });
+
+  it('синхронный throw транспорта — ошибка, а не вечный reconnecting', () => {
+    const onError = vi.fn();
+    configureApiClient({
+      httpClient: {
+        get: vi.fn(),
+        request: vi.fn(),
+        stream: () => {
+          throw new TypeError('Invalid header value');
+        },
+      },
+    });
+
+    apiStream('/s').subscribe(undefined, { onError });
+
+    expect((onError.mock.calls[0]![0] as ApiError).message).toBe(
+      'Invalid header value',
+    );
+  });
+
+  it('204 — конец без переподключений', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const statuses: StreamStatus[] = [];
+    apiStream('/s', { isFinal: () => false }).subscribe(undefined, {
+      onStatusChange: s => statuses.push(s),
+    });
+    last().options.onOpen?.(204, null);
+    last().options.onComplete();
+    vi.advanceTimersByTime(60_000);
+
+    expect(calls).toHaveLength(1);
+    expect(statuses.at(-1)).toBe('done');
+  });
+
+  it('200 с JSON вместо потока — ошибка без повторов', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/s', { isFinal: () => false }).subscribe(undefined, { onError });
+    last().options.onOpen?.(200, 'application/json');
+    vi.advanceTimersByTime(60_000);
+
+    expect(calls).toHaveLength(1);
+    expect((onError.mock.calls[0]![0] as ApiError).message).toMatch(
+      /text\/event-stream/,
+    );
+    expect(last().options.signal?.aborted).toBe(true);
+  });
+
+  it('params уходят в транспорт как query — и для строкового endpoint', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream<unknown, { orderId: number }>('/orders/events').subscribe(
+      { orderId: 5 },
+      {},
+    );
+
+    expect(last().url).toBe('/orders/events');
+    expect(last().options.params).toEqual({ orderId: 5 });
+  });
+
+  it('отклонённый onUnauthorized не становится необработанной ошибкой', async () => {
+    const { httpClient, last } = makeClient();
+    const reportError = vi.fn();
+    vi.stubGlobal('reportError', reportError);
+    configureApiClient({
+      httpClient,
+      onUnauthorized: () => Promise.reject(new Error('refresh failed')),
+    });
+
+    apiStream('/s').subscribe(undefined, {});
+    last().options.onError({ status: 401 });
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+
+    expect(reportError).toHaveBeenCalledWith(new Error('refresh failed'));
+    vi.unstubAllGlobals();
+  });
+
+  it('maxBytes — тихое переоткрытие с Last-Event-ID, статус не дёргается', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const statuses: StreamStatus[] = [];
+    const onOpen = vi.fn();
+    apiStream('/s', { isFinal: () => false, maxBytes: 30 }).subscribe(
+      undefined,
+      { onStatusChange: s => statuses.push(s), onOpen },
+    );
+    last().options.onOpen?.(200, 'text/event-stream');
+    last().options.onChunk('id: 1\ndata: aaaaaaaaaa\n\nid: 2\ndata: b\n\n');
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.options.signal?.aborted).toBe(true);
+    expect(last().options.headers).toEqual({ 'Last-Event-ID': '2' });
+
+    last().options.onOpen?.(200, 'text/event-stream');
+    expect(statuses).toEqual(['connecting', 'open']);
+    expect(onOpen).toHaveBeenCalledTimes(1);
+  });
+
+  it('idleTimeout работает и до ответа сервера', () => {
+    const { httpClient, calls } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', {
+      isFinal: () => false,
+      idleTimeout: 1000,
+      retryDelay: () => 10,
+    }).subscribe(undefined, {});
+    vi.advanceTimersByTime(1010);
+
+    expect(calls).toHaveLength(2);
   });
 });

@@ -349,6 +349,15 @@ const stop = answerStream.subscribe({ id: 1 }, { onEvent, onDone, onError });
   оборвать TCP без ошибки и без конца потока.
 - **Ошибки** — `ApiError` через `responseAdapter`; 401 вызывает
   `onUnauthorized`; прочие 4xx не повторяются.
+- **204** — конец без переподключений; 2xx не `text/event-stream` —
+  ошибка без повторов.
+- **Память.** `maxBytes` (по умолчанию 1 МБ): набрав столько в одном
+  соединении, поток тихо переоткрывается с `Last-Event-ID`.
+  `useStream(params, { keepEvents: 100 })` держит только последние
+  события; `0` — только `last`.
+- **params** уходят в транспорт как query (`options.params`), как у
+  `get()`. `xhrStream` сериализует их сам; если у клиента своя схема —
+  собери URL сам.
 - **Транспорт.** Нужен `httpClient.stream`. Готовый — `xhrStream()`
   (React Native и браузер; обычный `fetch` в RN не читает тело по частям):
 
