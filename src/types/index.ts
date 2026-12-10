@@ -333,6 +333,13 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   retryDelay?: (attempt: number) => number;
   /** Сколько раз подряд переподключаться. По умолчанию 5. */
   maxRetries?: number;
+  /**
+   * Сколько мс без единого байта (включая пинги-комментарии) считать
+   * соединение мёртвым и переподключаться. По умолчанию выключено.
+   * Ставь в 2–3 раза больше интервала пингов сервера: мобильная сеть
+   * может оборвать TCP молча, без ошибки и без конца потока.
+   */
+  idleTimeout?: number;
 };
 
 export type StreamHandlers<TData> = {

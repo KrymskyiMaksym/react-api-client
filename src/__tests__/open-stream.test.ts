@@ -271,3 +271,47 @@ describe('apiStream.subscribe', () => {
     expect(events).toEqual([]);
   });
 });
+
+describe('apiStream idleTimeout', () => {
+  beforeEach(() => {
+    setQueryClient(new QueryClient());
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('тишина дольше idleTimeout — обрыв и переподключение с Last-Event-ID', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', {
+      isFinal: () => false,
+      idleTimeout: 1000,
+      retryDelay: () => 10,
+    }).subscribe(undefined, {});
+
+    last().options.onOpen?.(200);
+    last().options.onChunk('id: 9\ndata: x\n\n');
+    vi.advanceTimersByTime(999);
+    last().options.onChunk(': ping\n');
+    vi.advanceTimersByTime(999);
+    expect(calls).toHaveLength(1);
+
+    vi.advanceTimersByTime(1);
+    expect(calls[0]!.options.signal?.aborted).toBe(true);
+    vi.advanceTimersByTime(10);
+    expect(calls).toHaveLength(2);
+    expect(last().options.headers).toEqual({ 'Last-Event-ID': '9' });
+  });
+
+  it('без idleTimeout тишина ничего не рвёт', () => {
+    const { httpClient, calls } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', { isFinal: () => false }).subscribe(undefined, {});
+    vi.advanceTimersByTime(600_000);
+    expect(calls).toHaveLength(1);
+  });
+});

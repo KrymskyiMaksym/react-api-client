@@ -75,6 +75,7 @@ export function openStream<TData, RequestParamsType>(
     cacheTo,
     retryDelay = defaultRetryDelay,
     maxRetries = DEFAULT_MAX_RETRIES,
+    idleTimeout,
   } = options;
 
   const url = buildEndpoint(endpoint, params);
@@ -84,6 +85,12 @@ export function openStream<TData, RequestParamsType>(
   let stopped = false;
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearIdle = (): void => {
+    if (idleTimer !== null) clearTimeout(idleTimer);
+    idleTimer = null;
+  };
 
   const setStatus = (status: StreamStatus): void => {
     handlers.onStatusChange?.(status);
@@ -93,6 +100,7 @@ export function openStream<TData, RequestParamsType>(
     stopped = true;
     if (timer !== null) clearTimeout(timer);
     timer = null;
+    clearIdle();
     controller?.abort();
     controller = null;
   };
@@ -106,6 +114,8 @@ export function openStream<TData, RequestParamsType>(
 
   const scheduleRetry = (error: ApiError): void => {
     if (stopped) return;
+    clearIdle();
+    controller?.abort();
     controller = null;
     attempt += 1;
     if (attempt > maxRetries) {
@@ -149,7 +159,27 @@ export function openStream<TData, RequestParamsType>(
     const parser = new SseParser();
     const current = new AbortController();
     controller = current;
-    setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+    // При повторе статус `reconnecting` уже выставил scheduleRetry.
+    if (attempt === 0) setStatus('connecting');
+
+    // Тишина дольше idleTimeout — соединение считаем мёртвым: мобильная сеть
+    // умеет оборвать TCP так, что ни ошибки, ни конца потока клиент не увидит.
+    const touch = (): void => {
+      if (idleTimeout === undefined) return;
+      clearIdle();
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (stopped || controller !== current) return;
+        scheduleRetry(
+          new ApiError({
+            message: 'Stream idle timeout',
+            status: 0,
+            isNetworkError: true,
+          }),
+        );
+      }, idleTimeout);
+    };
+    touch();
 
     httpClient.stream(url, {
       headers:
@@ -157,11 +187,13 @@ export function openStream<TData, RequestParamsType>(
       signal: current.signal,
       onOpen: () => {
         if (stopped || controller !== current) return;
+        touch();
         setStatus('open');
         handlers.onOpen?.();
       },
       onChunk: text => {
         if (stopped || controller !== current) return;
+        touch();
         const messages = parser.push(text);
         if (parser.retry !== undefined) serverRetry = parser.retry;
         if (parser.lastEventId !== undefined) lastEventId = parser.lastEventId;

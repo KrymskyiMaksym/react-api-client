@@ -343,6 +343,10 @@ const stop = answerStream.subscribe({ id: 1 }, { onEvent, onDone, onError });
   `isFinal` → новая попытка с `Last-Event-ID` (паузы 1 → 2 → 5 с, до 5
   попыток; `retry:` сервера важнее). Настраивается `retryDelay` /
   `maxRetries`. Без `isFinal` штатный конец потока = `done`.
+- **Молчаливый обрыв.** `idleTimeout: 30_000` — если 30 с не пришло ни
+  байта (сервер шлёт пинги `: ping` каждые ~10 с), соединение считается
+  мёртвым и переоткрывается с `Last-Event-ID`. Мобильная сеть умеет
+  оборвать TCP без ошибки и без конца потока.
 - **Ошибки** — `ApiError` через `responseAdapter`; 401 вызывает
   `onUnauthorized`; прочие 4xx не повторяются.
 - **Транспорт.** Нужен `httpClient.stream`. Готовый — `xhrStream()`
