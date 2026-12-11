@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { xhrStream } from '../stream/xhr-stream';
+import { toHeaderValue, xhrStream } from '../stream/xhr-stream';
 
 /** Минимальный XMLHttpRequest, которым тест управляет вручную. */
 class FakeXhr {
@@ -191,5 +191,23 @@ describe('xhrStream', () => {
     expect(handlers.onChunk.mock.calls.map(c => c[0])).toEqual(['data: a\n\n']);
     expect(handlers.onComplete).not.toHaveBeenCalled();
     expect(handlers.onError).toHaveBeenCalledWith({ status: 0 });
+  });
+
+  it('Last-Event-ID с кириллицей — байтами UTF-8, без исключения', () => {
+    const { xhr } = open({ 'Last-Event-ID': 'заказ-1' });
+    expect(xhr.headers['Last-Event-ID']).toBe(toHeaderValue('заказ-1'));
+    const sent = xhr.headers['Last-Event-ID']!;
+    expect([...sent].every(ch => ch.charCodeAt(0) <= 0xff)).toBe(true);
+  });
+});
+
+describe('toHeaderValue', () => {
+  it('latin-1 — как есть', () => {
+    expect(toHeaderValue('abc-123_é')).toBe('abc-123_é');
+  });
+
+  it('кириллица и эмодзи — байты UTF-8', () => {
+    expect(toHeaderValue('я')).toBe('\u00d1\u008f');
+    expect(toHeaderValue('😀')).toBe('\u00f0\u009f\u0098\u0080');
   });
 });

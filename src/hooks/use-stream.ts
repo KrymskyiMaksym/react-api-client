@@ -11,6 +11,8 @@ import type {
   UseStreamResult,
 } from '../types';
 
+const DEFAULT_KEEP_EVENTS = 500;
+
 /**
  * Хук потока SSE поверх {@link openStream}: открывает соединение на mount
  * (или когда `enabled` становится true), закрывает на unmount и при смене params.
@@ -23,7 +25,7 @@ export function createUseStream<TData, RequestParamsType>(
     params: RequestParamsType,
     options: UseStreamOptions<TData> = {},
   ): UseStreamResult<TData> => {
-    const { enabled = true, keepEvents = Infinity } = options;
+    const { enabled = true, keepEvents = DEFAULT_KEEP_EVENTS } = options;
 
     const [events, setEvents] = useState<StreamEvent<TData>[]>([]);
     const [last, setLast] = useState<StreamEvent<TData> | undefined>();

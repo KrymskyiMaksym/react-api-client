@@ -100,11 +100,6 @@ export class SseParser {
     return messages;
   }
 
-  /** Есть недочитанное событие или строка. */
-  hasPending(): boolean {
-    return this.buffer !== '' || this.data.length > 0 || this.event !== '';
-  }
-
   /**
    * Соединение закрыто: хвостовой `\r` уже точно конец строки. Событие
    * без завершающей пустой строки по спецификации отбрасывается.

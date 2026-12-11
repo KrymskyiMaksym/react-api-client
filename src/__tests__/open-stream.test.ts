@@ -548,28 +548,6 @@ describe('apiStream: исправления после ревью', () => {
     vi.unstubAllGlobals();
   });
 
-  it('maxChars — тихое переоткрытие с Last-Event-ID, статус не дёргается', () => {
-    const { httpClient, calls, last } = makeClient();
-    configureApiClient({ httpClient });
-
-    const statuses: StreamStatus[] = [];
-    const onOpen = vi.fn();
-    apiStream('/s', { isFinal: () => false, maxChars: 30 }).subscribe(
-      undefined,
-      { onStatusChange: s => statuses.push(s), onOpen },
-    );
-    last().options.onOpen?.(200, 'text/event-stream');
-    last().options.onChunk('id: 1\ndata: aaaaaaaaaa\n\nid: 2\ndata: b\n\n');
-
-    expect(calls).toHaveLength(2);
-    expect(calls[0]!.options.signal?.aborted).toBe(true);
-    expect(last().options.headers).toEqual({ 'Last-Event-ID': '2' });
-
-    last().options.onOpen?.(200, 'text/event-stream');
-    expect(statuses).toEqual(['connecting', 'open']);
-    expect(onOpen).toHaveBeenCalledTimes(1);
-  });
-
   it('idleTimeout работает и до ответа сервера', () => {
     const { httpClient, calls } = makeClient();
     configureApiClient({ httpClient });
@@ -595,57 +573,6 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(last().url).toBe('/m/5/stream');
     expect(last().options.params).toBeUndefined();
-  });
-
-  it('maxChars без id — не переоткрывает (сервер прислал бы всё заново)', () => {
-    const { httpClient, calls, last } = makeClient();
-    configureApiClient({ httpClient });
-
-    apiStream('/s', { isFinal: () => false, maxChars: 10 }).subscribe(
-      undefined,
-      {},
-    );
-    last().options.onChunk('data: aaaaaaaaaaaaaaaa\n\n');
-
-    expect(calls).toHaveLength(1);
-  });
-
-  it('maxChars посреди события — ждёт его конца', () => {
-    const { httpClient, calls, last } = makeClient();
-    configureApiClient({ httpClient });
-
-    const events: StreamEvent[] = [];
-    apiStream('/s', { isFinal: () => false, maxChars: 10 }).subscribe(
-      undefined,
-      { onEvent: e => events.push(e) },
-    );
-    last().options.onChunk('id: 1\ndata: a\n\nid: 2\ndata: bbbbbbbbbb');
-    expect(calls).toHaveLength(1);
-
-    last().options.onChunk('bb\n\n');
-    expect(events.map(e => e.id)).toEqual(['1', '2']);
-    expect(calls).toHaveLength(2);
-    expect(last().options.headers).toEqual({ 'Last-Event-ID': '2' });
-  });
-
-  it('сервер без поддержки Last-Event-ID: повторы не задваиваются', () => {
-    const { httpClient, last } = makeClient();
-    configureApiClient({ httpClient });
-
-    const events: StreamEvent[] = [];
-    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
-      undefined,
-      { onEvent: e => events.push(e) },
-    );
-    last().options.onChunk('id: 1\ndata: a\n\nid: 2\ndata: b\n\n');
-    last().options.onError({ status: 0 });
-    vi.advanceTimersByTime(10);
-    // Сервер начал сначала.
-    last().options.onChunk(
-      'id: 1\ndata: a\n\nid: 2\ndata: b\n\nid: 3\ndata: c\n\n',
-    );
-
-    expect(events.map(e => e.id)).toEqual(['1', '2', '3']);
   });
 
   it('повтор одного и того же события не сбрасывает счётчик попыток', () => {
@@ -721,5 +648,116 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(onDone).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(1);
+  });
+
+  it('одинаковый id у разных событий — все доходят (повторы не режутся)', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const events: StreamEvent[] = [];
+    apiStream('/s').subscribe(undefined, { onEvent: e => events.push(e) });
+    last().options.onChunk(
+      'id: 42\ndata: a\n\nid: 42\ndata: b\n\nid: 42\ndata: c\n\n',
+    );
+
+    expect(events.map(e => e.data)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('событие с новым id после переподключения сбрасывает счётчик попыток', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/s', {
+      isFinal: () => false,
+      maxRetries: 1,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    for (let i = 1; i <= 4; i++) {
+      last().options.onChunk(`id: ${i}\ndata: x\n\n`);
+      last().options.onError({ status: 503 });
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(5);
+  });
+
+  it('responseAdapter.toError бросает — поток всё равно переподключается', () => {
+    const { httpClient, calls, last } = makeClient();
+    vi.stubGlobal('reportError', vi.fn());
+    configureApiClient({
+      httpClient,
+      responseAdapter: {
+        toError: (raw: unknown) => {
+          throw new TypeError(`no message in ${String(raw)}`);
+        },
+      },
+    });
+
+    const statuses: StreamStatus[] = [];
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onStatusChange: s => statuses.push(s) },
+    );
+    last().options.onError({ status: 503 });
+    vi.advanceTimersByTime(10);
+
+    expect(statuses).toContain('reconnecting');
+    expect(calls).toHaveLength(2);
+    vi.unstubAllGlobals();
+  });
+
+  it('транспорт без onOpen — статус open с первого куска, и после переподключения', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const statuses: StreamStatus[] = [];
+    const onOpen = vi.fn();
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onStatusChange: s => statuses.push(s), onOpen },
+    );
+    last().options.onChunk('data: a\n\n');
+    last().options.onError({ status: 0 });
+    vi.advanceTimersByTime(10);
+    last().options.onChunk('data: b\n\n');
+
+    expect(statuses).toEqual(['connecting', 'open', 'reconnecting', 'open']);
+    expect(onOpen).toHaveBeenCalledTimes(2);
+  });
+
+  it('функция endpoint без params вызывается', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream(() => '/feed/stream').subscribe(undefined, {});
+
+    expect(last().url).toBe('/feed/stream');
+  });
+
+  it('конфиг сброшен, пока поток ждёт переподключения — ошибка, а не вечный reconnecting', async () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    const config = await import('../config');
+
+    const onError = vi.fn();
+    const statuses: StreamStatus[] = [];
+    apiStream('/s', { isFinal: () => false, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onError, onStatusChange: s => statuses.push(s) },
+    );
+    last().options.onError({ status: 0 });
+    const spy = vi.spyOn(config, 'getConfig').mockImplementation(() => {
+      throw new Error('API client is not configured.');
+    });
+    vi.advanceTimersByTime(10);
+    spy.mockRestore();
+
+    expect(statuses.at(-1)).toBe('error');
+    expect((onError.mock.calls[0]![0] as ApiError).message).toMatch(
+      /not configured/,
+    );
   });
 });

@@ -1,7 +1,6 @@
 import { getConfig } from '../config';
 import { ApiError, toApiError } from '../errors';
 import { getQueryClient } from '../query/client';
-import { buildEndpoint } from '../utils';
 import { SseParser, type SseMessage } from './sse-parser';
 
 import type {
@@ -13,9 +12,6 @@ import type {
 } from '../types';
 
 const DEFAULT_MAX_RETRIES = 5;
-const DEFAULT_MAX_CHARS = 1024 * 1024;
-/** Сколько id помнить, чтобы не отдать событие повторно после переподключения. */
-const SEEN_IDS_LIMIT = 1000;
 
 /** 1 с, 2 с, дальше по 5 с. */
 export const defaultRetryDelay = (attempt: number): number =>
@@ -52,12 +48,18 @@ function toStreamError(error: StreamTransportError): ApiError {
   }
 
   const body = error.body ? parseData(error.body) : undefined;
-  const adapter = getConfig().responseAdapter;
+  const fallback = (): ApiError =>
+    toApiError({ response: { status: error.status, data: body } });
 
-  return (
-    adapter?.toError?.(body, error.status) ??
-    toApiError({ response: { status: error.status, data: body } })
-  );
+  // toError — код потребителя: если он упадёт, поток не должен повиснуть.
+  try {
+    return (
+      getConfig().responseAdapter?.toError?.(body, error.status) ?? fallback()
+    );
+  } catch (thrown) {
+    reportError(thrown);
+    return fallback();
+  }
 }
 
 /**
@@ -111,13 +113,11 @@ export function openStream<TData, RequestParamsType>(
     cacheTo,
     retryDelay = defaultRetryDelay,
     maxRetries = DEFAULT_MAX_RETRIES,
-    maxChars = DEFAULT_MAX_CHARS,
     idleTimeout,
   } = options;
 
-  const url = buildEndpoint(endpoint, params);
-  // Строковый endpoint — params в query, как у GET. Функция endpoint уже
-  // вложила их в путь: дублировать в query (`/x/5?id=5`) незачем.
+  // Строковый endpoint — params в query, как у GET. Функция endpoint сама
+  // вкладывает их в путь: дублировать в query (`/x/5?id=5`) незачем.
   const query =
     typeof endpoint === 'string' &&
     params !== null &&
@@ -132,17 +132,6 @@ export function openStream<TData, RequestParamsType>(
   let controller: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
-  // id уже отданных событий: сервер, который не умеет продолжать с
-  // Last-Event-ID и шлёт всё сначала, не задвоит события у потребителя.
-  const seenIds = new Set<string>();
-
-  const remember = (id: string): void => {
-    seenIds.add(id);
-    if (seenIds.size > SEEN_IDS_LIMIT) {
-      const oldest = seenIds.values().next().value;
-      if (oldest !== undefined) seenIds.delete(oldest);
-    }
-  };
 
   /** Код потребителя: исключение = «нет», о нём сообщаем, поток живёт. */
   const checkFinal = (event: StreamEvent<TData>): boolean => {
@@ -190,16 +179,11 @@ export function openStream<TData, RequestParamsType>(
     safely(() => handlers.onError?.(error));
   };
 
-  /** Закрыть текущее соединение и открыть новое (с Last-Event-ID). */
-  const drop = (): void => {
+  const scheduleRetry = (error: ApiError): void => {
+    if (stopped) return;
     clearIdle();
     controller?.abort();
     controller = null;
-  };
-
-  const scheduleRetry = (error: ApiError): void => {
-    if (stopped) return;
-    drop();
     attempt += 1;
     if (attempt > maxRetries) {
       fail(error);
@@ -223,92 +207,104 @@ export function openStream<TData, RequestParamsType>(
     safely(() => handlers.onDone?.(event));
   };
 
-  /** silent — плановое переоткрытие по maxChars: статус и onOpen не дёргаем. */
-  const connect = (silent = false): void => {
+  const connect = (): void => {
     if (stopped) return;
 
-    const { httpClient, onUnauthorized } = getConfig();
-    if (!httpClient.stream) {
-      fail(
-        new ApiError({
-          message:
-            'httpClient.stream is not implemented — потоки недоступны. См. xhrStream().',
-          status: 0,
-        }),
-      );
-      return;
-    }
-
-    parser.reset();
-    const current = new AbortController();
-    controller = current;
-    // При повторе статус `reconnecting` уже выставил scheduleRetry.
-    if (attempt === 0 && !silent) setStatus('connecting');
-
-    let chars = 0;
-    let noContent = false;
-    const isCurrent = (): boolean => !stopped && controller === current;
-
-    /**
-     * Отдаёт события потребителю. false — поток остановлен (финал, close()
-     * в onEvent) и дальше ничего делать не надо.
-     */
-    const deliver = (messages: SseMessage[]): boolean => {
-      for (const message of messages) {
-        if (!isCurrent()) return false;
-        const event = toEvent<TData>(message);
-
-        // Повтором считаем только событие со своим `id:` — унаследованный
-        // id у события без `id:` ничего не говорит.
-        if (message.hasOwnId && event.id !== undefined) {
-          // Повтор после переподключения — уже отдан, пропускаем.
-          if (seenIds.has(event.id)) continue;
-          remember(event.id);
-        }
-        // Новое событие — поток продвинулся, счётчик попыток с нуля. Повторы
-        // его не сбрасывают: иначе сервер, что шлёт одно и то же и рвёт
-        // соединение, держал бы клиент в вечных переподключениях.
-        attempt = 0;
-
-        safely(() => handlers.onEvent?.(event));
-        // Потребитель мог закрыть поток прямо в onEvent.
-        if (!isCurrent()) return false;
-        if (checkFinal(event)) {
-          finish(event);
-          return false;
-        }
-      }
-      return isCurrent();
-    };
-
-    // Тишина дольше idleTimeout — соединение считаем мёртвым: мобильная сеть
-    // умеет оборвать TCP так, что ни ошибки, ни конца потока клиент не увидит.
-    const touch = (): void => {
-      if (idleTimeout === undefined) return;
-      clearIdle();
-      idleTimer = setTimeout(() => {
-        idleTimer = null;
-        if (!isCurrent()) return;
-        scheduleRetry(
+    // Всё, что может бросить синхронно (конфиг сброшен при logout, функция
+    // endpoint, транспорт), — внутри try: из таймера переподключения
+    // исключение улетело бы мимо, а поток вечно висел бы в reconnecting.
+    try {
+      const { httpClient, onUnauthorized } = getConfig();
+      if (!httpClient.stream) {
+        fail(
           new ApiError({
-            message: 'Stream idle timeout',
+            message:
+              'httpClient.stream is not implemented — потоки недоступны. См. xhrStream().',
             status: 0,
-            isNetworkError: true,
           }),
         );
-      }, idleTimeout);
-    };
+        return;
+      }
 
-    // Таймер тишины идёт и до ответа сервера: зависшее открытие — тоже обрыв.
-    touch();
+      // Функцию endpoint вызываем всегда — и без params (`() => '/feed'`).
+      const url = typeof endpoint === 'function' ? endpoint(params) : endpoint;
 
-    const headers: Record<string, string> = {};
-    // Пустой id — сервер сбросил его: заголовок не шлём (спецификация).
-    if (parser.lastEventId !== undefined && parser.lastEventId !== '') {
-      headers['Last-Event-ID'] = parser.lastEventId;
-    }
+      parser.reset();
+      const current = new AbortController();
+      controller = current;
+      // При повторе статус `reconnecting` уже выставил scheduleRetry.
+      if (attempt === 0) setStatus('connecting');
 
-    try {
+      let opened = false;
+      let noContent = false;
+      const isCurrent = (): boolean => !stopped && controller === current;
+
+      const headers: Record<string, string> = {};
+      // Пустой id — сервер сбросил его: заголовок не шлём (спецификация).
+      const resumeId =
+        parser.lastEventId !== undefined && parser.lastEventId !== ''
+          ? parser.lastEventId
+          : undefined;
+      if (resumeId !== undefined) headers['Last-Event-ID'] = resumeId;
+
+      // Тишина дольше idleTimeout — соединение мёртвое: мобильная сеть умеет
+      // оборвать TCP так, что ни ошибки, ни конца потока клиент не увидит.
+      const touch = (): void => {
+        if (idleTimeout === undefined) return;
+        clearIdle();
+        idleTimer = setTimeout(() => {
+          idleTimer = null;
+          if (!isCurrent()) return;
+          scheduleRetry(
+            new ApiError({
+              message: 'Stream idle timeout',
+              status: 0,
+              isNetworkError: true,
+            }),
+          );
+        }, idleTimeout);
+      };
+
+      /** Соединение живое: статус `open` и onOpen — ровно один раз. */
+      const markOpen = (): void => {
+        if (opened) return;
+        opened = true;
+        setStatus('open');
+        safely(() => handlers.onOpen?.());
+      };
+
+      /**
+       * Отдаёт события потребителю. false — поток остановлен (финал,
+       * close() в onEvent) и дальше ничего делать не надо.
+       */
+      const deliver = (messages: SseMessage[]): boolean => {
+        for (const message of messages) {
+          if (!isCurrent()) return false;
+          const event = toEvent<TData>(message);
+
+          // Поток продвинулся — счётчик попыток с нуля. Событие с тем же id,
+          // что мы прислали в Last-Event-ID, — повтор старого, не прогресс:
+          // иначе сервер, что шлёт его и рвёт соединение, держал бы клиент в
+          // вечных переподключениях. В потоке без id прогресс — любое событие.
+          const progressed = message.hasOwnId
+            ? event.id !== resumeId
+            : resumeId === undefined;
+          if (progressed) attempt = 0;
+
+          safely(() => handlers.onEvent?.(event));
+          // Потребитель мог закрыть поток прямо в onEvent.
+          if (!isCurrent()) return false;
+          if (checkFinal(event)) {
+            finish(event);
+            return false;
+          }
+        }
+        return isCurrent();
+      };
+
+      // Таймер тишины идёт и до ответа сервера: зависшее открытие — тоже обрыв.
+      touch();
+
       httpClient.stream(url, {
         headers,
         params: query,
@@ -330,30 +326,15 @@ export function openStream<TData, RequestParamsType>(
             return;
           }
           touch();
-          if (silent) return;
-          setStatus('open');
-          safely(() => handlers.onOpen?.());
+          markOpen();
         },
         onChunk: text => {
           if (!isCurrent() || noContent) return;
           touch();
-          chars += text.length;
-
-          if (!deliver(parser.push(text))) return;
-
-          // Тело соединения копится в транспорте — переоткрываем, пока
-          // память не выросла. Только если сервер умеет продолжать (есть
-          // id) и событие дочитано: иначе он прислал бы всё заново, а
-          // событие больше лимита не дочиталось бы никогда.
-          if (
-            chars >= maxChars &&
-            parser.lastEventId !== undefined &&
-            parser.lastEventId !== '' &&
-            !parser.hasPending()
-          ) {
-            drop();
-            connect(true);
-          }
+          // onOpen необязателен: транспорт, который его не зовёт, открыл
+          // соединение, раз пошли данные.
+          markOpen();
+          deliver(parser.push(text));
         },
         onError: error => {
           if (!isCurrent()) return;
@@ -395,7 +376,7 @@ export function openStream<TData, RequestParamsType>(
             setStatus('done');
             return;
           }
-          // Сервер закрыл поток до финального события — продолжаем с lastEventId.
+          // Сервер закрыл поток до финального события — продолжаем с Last-Event-ID.
           scheduleRetry(
             new ApiError({
               message: 'Stream closed before the final event',
@@ -406,7 +387,7 @@ export function openStream<TData, RequestParamsType>(
         },
       });
     } catch (error) {
-      // Транспорт упал синхронно (плохой URL, недопустимый заголовок) —
+      // Синхронная ошибка (конфиг сброшен, плохой URL, транспорт) —
       // повтор не поможет.
       fail(
         error instanceof ApiError

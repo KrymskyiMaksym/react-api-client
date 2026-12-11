@@ -131,4 +131,11 @@ describe('useStream', () => {
     expect(state.current?.events).toEqual([]);
     expect(state.current?.last?.data).toBe('a');
   });
+
+  it('по умолчанию держит 500 последних событий', () => {
+    const { state } = mount({ id: 1 });
+    act(() => calls[0]!.onChunk('data: x\n\n'.repeat(600)));
+    expect(state.current?.events).toHaveLength(500);
+    expect(state.current?.last?.data).toBe('x');
+  });
 });
