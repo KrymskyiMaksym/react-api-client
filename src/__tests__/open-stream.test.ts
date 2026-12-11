@@ -958,4 +958,25 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(onError).toHaveBeenCalledTimes(1);
   });
+
+  it('соединение: заголовки и тишина до idleTimeout — не «стабильное», maxRetries работает', () => {
+    fakeMonotonicClock();
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', {
+      idleTimeout: 30_000,
+      maxRetries: 2,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      vi.advanceTimersByTime(30_000);
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });

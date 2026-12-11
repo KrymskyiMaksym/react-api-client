@@ -258,6 +258,8 @@ export function openStream<TData, RequestParamsType>(
 
       let opened = false;
       let openedAt = 0;
+      /** Последний полученный байт — стабильность мерим до него, не до таймера тишины. */
+      let lastActivityAt = 0;
       let noContent = false;
       let firstEvent = true;
       const isCurrent = (): boolean => !stopped && controller === current;
@@ -294,19 +296,26 @@ export function openStream<TData, RequestParamsType>(
         if (opened) return;
         opened = true;
         openedAt = now();
+        lastActivityAt = openedAt;
         setStatus('open');
         safely(() => handlers.onOpen?.());
       };
 
       /**
-       * Долго жившее соединение бесконечной ленты — рабочее: его конец не
-       * неудачная попытка. Потоку с isFinal важен результат, а не время:
+       * Соединение бесконечной ленты, по которому данные (хоть пинги) шли
+       * 10 с и дольше, — рабочее: его конец не неудачная попытка. Меряем
+       * до последнего байта: иначе соединение, отдавшее заголовки и
+       * замолчавшее, на таймере тишины всегда выглядело бы стабильным. Потоку с isFinal важен результат, а не время:
        * там попытки сбрасывает только событие, иначе поток, чей финал
        * никогда не придёт (задача на сервере упала, а эндпоинт пингует),
        * переподключался бы вечно вместо ошибки.
        */
       const resetIfStable = (): void => {
-        if (!isFinal && opened && now() - openedAt >= STABLE_CONNECTION_MS) {
+        if (
+          !isFinal &&
+          opened &&
+          lastActivityAt - openedAt >= STABLE_CONNECTION_MS
+        ) {
           attempt = 0;
         }
       };
@@ -376,6 +385,7 @@ export function openStream<TData, RequestParamsType>(
           // onOpen необязателен: транспорт, который его не зовёт, открыл
           // соединение, раз пошли данные.
           markOpen();
+          lastActivityAt = now();
           deliver(parser.push(text));
         },
         onError: error => {
