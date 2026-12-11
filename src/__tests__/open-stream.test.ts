@@ -979,4 +979,45 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(onError).toHaveBeenCalledTimes(1);
   });
+
+  it('тихая лента без пингов, прокси рвёт сетевой ошибкой после минуты — живёт', () => {
+    fakeMonotonicClock();
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { retryDelay: () => 10 }).subscribe(undefined, {
+      onError,
+    });
+
+    for (let i = 0; i < 8; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      vi.advanceTimersByTime(60_000);
+      last().options.onError({ status: 0 });
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(9);
+  });
+
+  it('сетевая ошибка сразу после открытия — неудача, maxRetries работает', () => {
+    fakeMonotonicClock();
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { maxRetries: 2, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onError },
+    );
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      last().options.onError({ status: 0 });
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
 });

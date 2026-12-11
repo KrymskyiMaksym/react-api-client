@@ -258,7 +258,10 @@ export function openStream<TData, RequestParamsType>(
 
       let opened = false;
       let openedAt = 0;
-      /** Последний полученный байт — стабильность мерим до него, не до таймера тишины. */
+      /**
+       * Последняя весть от сети: байт данных, штатное закрытие или ошибка.
+       * Стабильность мерим до неё — не до нашего таймера тишины.
+       */
       let lastActivityAt = 0;
       let noContent = false;
       let firstEvent = true;
@@ -401,6 +404,9 @@ export function openStream<TData, RequestParamsType>(
             return;
           }
           if (isRetriable(error.status)) {
+            // Ошибка — весть от сети: соединение жило до неё. Активность не
+            // обновляет только наш таймер тишины (там сеть молчала).
+            lastActivityAt = now();
             resetIfStable();
             scheduleRetry(apiError);
           } else {
