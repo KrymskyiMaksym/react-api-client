@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { toHeaderValue, xhrStream } from '../stream/xhr-stream';
+import { toHeaderValue, withQuery, xhrStream } from '../stream/xhr-stream';
 
 /** Минимальный XMLHttpRequest, которым тест управляет вручную. */
 class FakeXhr {
@@ -14,6 +14,7 @@ class FakeXhr {
   url = '';
   headers: Record<string, string> = {};
   aborted = false;
+  withCredentials = false;
   onreadystatechange: (() => void) | null = null;
   onerror: (() => void) | null = null;
   ontimeout: (() => void) | null = null;
@@ -216,6 +217,26 @@ describe('xhrStream', () => {
       FakeXhr.strictHeaders = false;
     }
   });
+  it('без Cache-Control; Accept приложения не склеивается с нашим', () => {
+    const { xhr } = open({
+      Accept: 'application/json',
+      Authorization: 'Bearer t',
+    });
+    expect(xhr.headers).toEqual({
+      Accept: 'text/event-stream',
+      Authorization: 'Bearer t',
+    });
+  });
+
+  it('withCredentials ставится на XHR', () => {
+    xhrStream('https://api.test/s', {
+      withCredentials: true,
+      onChunk: vi.fn(),
+      onError: vi.fn(),
+      onComplete: vi.fn(),
+    });
+    expect(FakeXhr.last.withCredentials).toBe(true);
+  });
 });
 
 describe('toHeaderValue', () => {
@@ -226,5 +247,13 @@ describe('toHeaderValue', () => {
   it('кириллица и эмодзи — байты UTF-8', () => {
     expect(toHeaderValue('я')).toBe('\u00d1\u008f');
     expect(toHeaderValue('😀')).toBe('\u00f0\u009f\u0098\u0080');
+  });
+});
+
+describe('withQuery', () => {
+  it('Date — ISO-строкой без кавычек', () => {
+    expect(withQuery('/feed', { since: new Date(0) })).toBe(
+      '/feed?since=1970-01-01T00%3A00%3A00.000Z',
+    );
   });
 });

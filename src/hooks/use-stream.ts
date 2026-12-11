@@ -48,7 +48,11 @@ export function createUseStream<TData, RequestParamsType>(
 
     useEffect(() => {
       if (!enabled) {
+        // Поток не идёт — и старые события / ошибка ему не принадлежат.
         setStatus('idle');
+        setEvents([]);
+        setLast(undefined);
+        setError(null);
         return;
       }
 

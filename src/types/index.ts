@@ -298,6 +298,11 @@ export type StreamRequestOptions = {
    * способом, что и обычные GET-запросы клиента.
    */
   params?: Record<string, unknown>;
+  /**
+   * Слать cookie на другой origin (браузер; как `withCredentials` у
+   * EventSource). В React Native cookie и так уходят.
+   */
+  withCredentials?: boolean;
   signal?: AbortSignal;
   /**
    * Соединение открыто, сервер ответил 2xx. `contentType` — заголовок
@@ -343,6 +348,8 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   retryDelay?: (attempt: number) => number;
   /** Сколько раз подряд переподключаться. По умолчанию 5. */
   maxRetries?: number;
+  /** Слать cookie на другой origin (браузер), см. `StreamRequestOptions`. */
+  withCredentials?: boolean;
   /**
    * Сколько мс без единого байта (включая пинги-комментарии) считать
    * соединение мёртвым и переподключаться. По умолчанию выключено.
@@ -367,8 +374,9 @@ export type UseStreamOptions<TData> = {
   enabled?: boolean;
   /**
    * Сколько последних событий держать в `events`. По умолчанию 500 —
-   * потоки токенов и бесконечные ленты не раздувают память. `Infinity` —
-   * все; `0` — только `last`.
+   * потоки токенов и бесконечные ленты не раздувают память. `0` — только
+   * `last`. `Infinity` — все, но каждое событие копирует весь массив:
+   * на длинном потоке токенов это квадратично.
    */
   keepEvents?: number;
   onEvent?: (event: StreamEvent<TData>) => void;

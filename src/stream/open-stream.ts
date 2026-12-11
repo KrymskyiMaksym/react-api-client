@@ -12,6 +12,12 @@ import type {
 } from '../types';
 
 const DEFAULT_MAX_RETRIES = 5;
+/**
+ * Соединение, продержавшееся столько, — рабочее: его закрытие (лимит жизни
+ * соединения на сервере или прокси) не считается неудачной попыткой, даже
+ * если в нём были только пинги.
+ */
+const STABLE_CONNECTION_MS = 10_000;
 
 /** 1 с, 2 с, дальше по 5 с. */
 export const defaultRetryDelay = (attempt: number): number =>
@@ -122,6 +128,7 @@ export function openStream<TData, RequestParamsType>(
     retryDelay = defaultRetryDelay,
     maxRetries = DEFAULT_MAX_RETRIES,
     idleTimeout,
+    withCredentials,
   } = options;
 
   // Строковый endpoint — params в query, как у GET. Функция endpoint сама
@@ -244,6 +251,7 @@ export function openStream<TData, RequestParamsType>(
       if (attempt === 0) setStatus('connecting');
 
       let opened = false;
+      let openedAt = 0;
       let noContent = false;
       let firstEvent = true;
       const isCurrent = (): boolean => !stopped && controller === current;
@@ -278,8 +286,15 @@ export function openStream<TData, RequestParamsType>(
       const markOpen = (): void => {
         if (opened) return;
         opened = true;
+        openedAt = Date.now();
         setStatus('open');
         safely(() => handlers.onOpen?.());
+      };
+
+      /** Долго жившее соединение — рабочее: его конец не неудачная попытка. */
+      const resetIfStable = (): void => {
+        if (opened && Date.now() - openedAt >= STABLE_CONNECTION_MS)
+          attempt = 0;
       };
 
       /**
@@ -320,6 +335,7 @@ export function openStream<TData, RequestParamsType>(
       httpClient.stream(url, {
         headers,
         params: query,
+        withCredentials,
         signal: current.signal,
         onOpen: (status, contentType) => {
           if (!isCurrent()) return;
@@ -361,6 +377,7 @@ export function openStream<TData, RequestParamsType>(
             return;
           }
           if (isRetriable(error.status)) {
+            resetIfStable();
             scheduleRetry(apiError);
           } else {
             fail(apiError);
@@ -391,6 +408,7 @@ export function openStream<TData, RequestParamsType>(
           // Сервер закрыл соединение: до финального события — или поток без
           // isFinal (бесконечная лента, как у EventSource). Продолжаем с
           // Last-Event-ID; конец потока — 204 или close().
+          resetIfStable();
           scheduleRetry(
             new ApiError({
               message: 'Stream closed by the server',

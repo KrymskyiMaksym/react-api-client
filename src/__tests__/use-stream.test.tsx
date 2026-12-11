@@ -138,4 +138,20 @@ describe('useStream', () => {
     expect(state.current?.events).toHaveLength(500);
     expect(state.current?.last?.data).toBe('x');
   });
+
+  it('enabled=false очищает события и ошибку старого потока', () => {
+    const { state, rerender } = mount({ id: 1 });
+    act(() => {
+      calls[0]!.onChunk('data: a\n\n');
+      calls[0]!.onError({ status: 404 });
+    });
+    expect(state.current?.error).not.toBeNull();
+
+    rerender({ id: 1 }, false);
+
+    expect(state.current?.status).toBe('idle');
+    expect(state.current?.events).toEqual([]);
+    expect(state.current?.last).toBeUndefined();
+    expect(state.current?.error).toBeNull();
+  });
 });

@@ -14,7 +14,11 @@ export function withQuery(
   const add = (key: string, value: unknown): void => {
     if (value === undefined || value === null) return;
     const encoded =
-      typeof value === 'object' ? JSON.stringify(value) : String(value);
+      value instanceof Date
+        ? value.toISOString()
+        : typeof value === 'object'
+          ? JSON.stringify(value)
+          : String(value);
     parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(encoded)}`);
   };
   for (const [key, value] of Object.entries(params)) {
@@ -72,6 +76,7 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
   const {
     headers = {},
     params,
+    withCredentials,
     signal,
     onOpen,
     onChunk,
@@ -110,9 +115,15 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
   const ok = (): boolean => xhr.status >= 200 && xhr.status < 300;
 
   xhr.open('GET', withQuery(url, params), true);
+  if (withCredentials !== undefined) xhr.withCredentials = withCredentials;
+
+  // Без Cache-Control: он не из «безопасных» заголовков и заставил бы
+  // браузер делать CORS-preflight на каждый поток (EventSource его не шлёт).
   xhr.setRequestHeader('Accept', 'text/event-stream');
-  xhr.setRequestHeader('Cache-Control', 'no-cache');
   for (const [name, value] of Object.entries(headers)) {
+    // setRequestHeader дописывает к уже заданному значению — Accept
+    // приложения (`application/json`) склеился бы с нашим.
+    if (name.toLowerCase() === 'accept') continue;
     try {
       // React Native принимает не-латиницу и сам кодирует её в UTF-8.
       xhr.setRequestHeader(name, value);

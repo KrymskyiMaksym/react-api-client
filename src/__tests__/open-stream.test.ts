@@ -848,4 +848,53 @@ describe('apiStream: исправления после ревью', () => {
     consoleError.mockRestore();
     vi.unstubAllGlobals();
   });
+
+  it('тихая лента: сервер закрывает соединение после 10 с пингов — живёт сколько угодно', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { retryDelay: () => 10 }).subscribe(undefined, {
+      onError,
+    });
+
+    for (let i = 0; i < 8; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      last().options.onChunk(': ping\n');
+      vi.advanceTimersByTime(10_000);
+      last().options.onComplete();
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(9);
+  });
+
+  it('сервер закрывает соединение сразу после открытия — это неудачи, maxRetries работает', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { maxRetries: 2, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onError },
+    );
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      last().options.onComplete();
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('withCredentials уходит в транспорт', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    apiStream('/s', { withCredentials: true }).subscribe(undefined, {});
+
+    expect(last().options.withCredentials).toBe(true);
+  });
 });
