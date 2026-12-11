@@ -11,6 +11,8 @@ import type {
   UseStreamResult,
 } from '../types';
 
+const DEFAULT_KEEP_EVENTS = 500;
+
 /**
  * Хук потока SSE поверх {@link openStream}: открывает соединение на mount
  * (или когда `enabled` становится true), закрывает на unmount и при смене params.
@@ -23,9 +25,10 @@ export function createUseStream<TData, RequestParamsType>(
     params: RequestParamsType,
     options: UseStreamOptions<TData> = {},
   ): UseStreamResult<TData> => {
-    const { enabled = true } = options;
+    const { enabled = true, keepEvents = DEFAULT_KEEP_EVENTS } = options;
 
     const [events, setEvents] = useState<StreamEvent<TData>[]>([]);
+    const [last, setLast] = useState<StreamEvent<TData> | undefined>();
     const [status, setStatus] = useState<StreamStatus>('idle');
     const [error, setError] = useState<ApiError | null>(null);
     const [generation, setGeneration] = useState(0);
@@ -33,6 +36,8 @@ export function createUseStream<TData, RequestParamsType>(
     // Колбэки — в ref, чтобы новая стрелка в каждом рендере не переоткрывала поток.
     const callbacks = useRef(options);
     callbacks.current = options;
+    const keepRef = useRef(keepEvents);
+    keepRef.current = keepEvents;
 
     const closeRef = useRef<(() => void) | null>(null);
 
@@ -43,11 +48,16 @@ export function createUseStream<TData, RequestParamsType>(
 
     useEffect(() => {
       if (!enabled) {
+        // Поток не идёт — и старые события / ошибка ему не принадлежат.
         setStatus('idle');
+        setEvents(prev => (prev.length === 0 ? prev : []));
+        setLast(undefined);
+        setError(null);
         return;
       }
 
-      setEvents([]);
+      setEvents(prev => (prev.length === 0 ? prev : []));
+      setLast(undefined);
       setError(null);
 
       const close = openStream<TData, RequestParamsType>(
@@ -57,7 +67,15 @@ export function createUseStream<TData, RequestParamsType>(
         {
           onStatusChange: setStatus,
           onEvent: event => {
-            setEvents(prev => [...prev, event]);
+            setLast(event);
+            const keep = keepRef.current;
+            if (keep > 0) {
+              setEvents(prev =>
+                prev.length < keep
+                  ? [...prev, event]
+                  : [...prev.slice(prev.length - keep + 1), event],
+              );
+            }
             callbacks.current.onEvent?.(event);
           },
           onDone: event => callbacks.current.onDone?.(event),
@@ -88,7 +106,7 @@ export function createUseStream<TData, RequestParamsType>(
 
     return {
       events,
-      last: events[events.length - 1],
+      last,
       status,
       error,
       close,

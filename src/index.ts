@@ -176,7 +176,7 @@ export default apiClient;
 export { apiMutation, apiPaginate, apiStream };
 
 // Потоки SSE
-export { xhrStream } from './stream/xhr-stream';
+export { xhrStream, withQuery, toHeaderValue } from './stream/xhr-stream';
 export { SseParser } from './stream/sse-parser';
 export type { SseMessage } from './stream/sse-parser';
 

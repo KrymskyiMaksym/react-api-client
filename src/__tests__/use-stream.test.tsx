@@ -103,4 +103,66 @@ describe('useStream', () => {
     expect(calls).toHaveLength(2);
     expect(state.current?.status).toBe('connecting');
   });
+
+  it('keepEvents ограничивает events, last живёт всегда', () => {
+    const state: { current?: UseStreamResult<string> } = {};
+    function Probe({ keep }: { keep: number }) {
+      state.current = stream.useStream({ id: 1 }, { keepEvents: keep });
+      return null;
+    }
+    const view = render(createElement(Probe, { keep: 2 }));
+    act(() => calls[0]!.onChunk('data: a\n\ndata: b\n\ndata: c\n\n'));
+    expect(state.current?.events.map(e => e.data)).toEqual(['b', 'c']);
+    expect(state.current?.last?.data).toBe('c');
+
+    view.rerender(createElement(Probe, { keep: 0 }));
+    act(() => calls[0]!.onChunk('data: d\n\n'));
+    expect(state.current?.last?.data).toBe('d');
+  });
+
+  it('keepEvents: 0 — events пустой, last есть', () => {
+    const state: { current?: UseStreamResult<string> } = {};
+    function Probe() {
+      state.current = stream.useStream({ id: 1 }, { keepEvents: 0 });
+      return null;
+    }
+    render(createElement(Probe));
+    act(() => calls[0]!.onChunk('data: a\n\n'));
+    expect(state.current?.events).toEqual([]);
+    expect(state.current?.last?.data).toBe('a');
+  });
+
+  it('по умолчанию держит 500 последних событий', () => {
+    const { state } = mount({ id: 1 });
+    act(() => calls[0]!.onChunk('data: x\n\n'.repeat(600)));
+    expect(state.current?.events).toHaveLength(500);
+    expect(state.current?.last?.data).toBe('x');
+  });
+
+  it('enabled=false очищает события и ошибку старого потока', () => {
+    const { state, rerender } = mount({ id: 1 });
+    act(() => {
+      calls[0]!.onChunk('data: a\n\n');
+      calls[0]!.onError({ status: 404 });
+    });
+    expect(state.current?.error).not.toBeNull();
+
+    rerender({ id: 1 }, false);
+
+    expect(state.current?.status).toBe('idle');
+    expect(state.current?.events).toEqual([]);
+    expect(state.current?.last).toBeUndefined();
+    expect(state.current?.error).toBeNull();
+  });
+
+  it('enabled=false на mount не пересоздаёт пустой events', () => {
+    const seen: unknown[] = [];
+    function Probe() {
+      const { events } = stream.useStream({ id: 1 }, { enabled: false });
+      seen.push(events);
+      return null;
+    }
+    render(createElement(Probe));
+    expect(new Set(seen).size).toBe(1);
+  });
 });

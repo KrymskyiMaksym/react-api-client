@@ -293,9 +293,25 @@ export type StreamTransportError = {
 export type StreamRequestOptions = {
   /** Дополнительные заголовки, напр. `Last-Event-ID` при переподключении. */
   headers?: Record<string, string>;
+  /**
+   * Query-параметры — как у `get()`: транспорт сериализует их тем же
+   * способом, что и обычные GET-запросы клиента.
+   */
+  params?: Record<string, unknown>;
+  /**
+   * Слать cookie на другой origin (браузер; как `withCredentials` у
+   * EventSource). Учитывается только `true`: в React Native cookie уходят
+   * и так, а `false` там отключил бы их совсем.
+   */
+  withCredentials?: boolean;
   signal?: AbortSignal;
-  /** Соединение открыто, сервер ответил 2xx. */
-  onOpen?: (status: number) => void;
+  /**
+   * Соединение открыто, сервер ответил 2xx. `contentType` — заголовок
+   * ответа, если транспорт его знает: по нему отличают поток от JSON.
+   * Необязателен: без него соединение считается открытым с первого куска
+   * данных, но 204 и чужой Content-Type тогда не распознать.
+   */
+  onOpen?: (status: number, contentType?: string | null) => void;
   /** Новый кусок текста тела (любой длины, строки могут рваться). */
   onChunk: (text: string) => void;
   /** HTTP ≥ 400 или сеть (status 0). После него — ничего. */
@@ -323,7 +339,7 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   isFinal?: (event: StreamEvent<TData>) => boolean;
   /**
    * Положить финальное событие в кэш — тогда обычный `useFetch` того же
-   * ресурсу одразу бачить результат.
+   * ресурса сразу видит результат.
    */
   cacheTo?: {
     key: (params: RequestParamsType) => readonly unknown[];
@@ -333,6 +349,8 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   retryDelay?: (attempt: number) => number;
   /** Сколько раз подряд переподключаться. По умолчанию 5. */
   maxRetries?: number;
+  /** Слать cookie на другой origin (браузер), см. `StreamRequestOptions`. */
+  withCredentials?: boolean;
   /**
    * Сколько мс без единого байта (включая пинги-комментарии) считать
    * соединение мёртвым и переподключаться. По умолчанию выключено.
@@ -355,13 +373,24 @@ export type StreamHandlers<TData> = {
 export type UseStreamOptions<TData> = {
   /** По умолчанию true. false — соединение не открывается (или закрывается). */
   enabled?: boolean;
+  /**
+   * Сколько последних событий держать в `events`. По умолчанию 500 —
+   * потоки токенов и бесконечные ленты не раздувают память. `0` — только
+   * `last`. `Infinity` — все, но каждое событие копирует весь массив:
+   * на длинном потоке токенов это квадратично.
+   */
+  keepEvents?: number;
   onEvent?: (event: StreamEvent<TData>) => void;
   onDone?: (event: StreamEvent<TData>) => void;
   onError?: (error: import('../errors').ApiError) => void;
 };
 
 export type UseStreamResult<TData> = {
-  /** Все события с момента открытия (без дублей после переподключения). */
+  /**
+   * События с момента открытия, не больше `keepEvents`. Повторы после
+   * переподключения клиент не отбрасывает: если сервер игнорирует
+   * `Last-Event-ID`, они сюда попадут.
+   */
   events: StreamEvent<TData>[];
   /** Последнее событие. */
   last: StreamEvent<TData> | undefined;
