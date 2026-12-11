@@ -432,6 +432,8 @@ export function openStream<TData, RequestParamsType>(
           // Сервер закрыл соединение: до финального события — или поток без
           // isFinal (бесконечная лента, как у EventSource). Продолжаем с
           // Last-Event-ID; конец потока — 204 или close().
+          // Штатное закрытие — тоже весть от сервера: соединение жило до него.
+          lastActivityAt = now();
           resetIfStable();
           scheduleRetry(
             new ApiError({
