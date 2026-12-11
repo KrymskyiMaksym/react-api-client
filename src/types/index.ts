@@ -300,7 +300,8 @@ export type StreamRequestOptions = {
   params?: Record<string, unknown>;
   /**
    * Слать cookie на другой origin (браузер; как `withCredentials` у
-   * EventSource). В React Native cookie и так уходят.
+   * EventSource). Учитывается только `true`: в React Native cookie уходят
+   * и так, а `false` там отключил бы их совсем.
    */
   withCredentials?: boolean;
   signal?: AbortSignal;

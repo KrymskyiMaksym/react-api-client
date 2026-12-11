@@ -13,12 +13,16 @@ export function withQuery(
   const parts: string[] = [];
   const add = (key: string, value: unknown): void => {
     if (value === undefined || value === null) return;
-    const encoded =
+    const encoded: string | null =
       value instanceof Date
-        ? value.toISOString()
+        ? Number.isNaN(value.getTime())
+          ? null
+          : value.toISOString()
         : typeof value === 'object'
           ? JSON.stringify(value)
           : String(value);
+    // Невалидная Date — пропускаем: toISOString() бросил бы RangeError.
+    if (encoded === null) return;
     parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(encoded)}`);
   };
   for (const [key, value] of Object.entries(params)) {
@@ -46,6 +50,13 @@ export function toHeaderValue(value: string): string {
   return encodeURIComponent(value).replace(
     /%([0-9A-F]{2})/g,
     (_, hex: string) => String.fromCharCode(parseInt(hex, 16)),
+  );
+}
+
+function isReactNative(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    (navigator as { product?: string }).product === 'ReactNative'
   );
 }
 
@@ -115,11 +126,16 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
   const ok = (): boolean => xhr.status >= 200 && xhr.status < 300;
 
   xhr.open('GET', withQuery(url, params), true);
-  if (withCredentials !== undefined) xhr.withCredentials = withCredentials;
+  // Только true: в React Native по умолчанию cookie уходят, и явный false
+  // отключил бы их там совсем.
+  if (withCredentials) xhr.withCredentials = true;
 
-  // Без Cache-Control: он не из «безопасных» заголовков и заставил бы
-  // браузер делать CORS-preflight на каждый поток (EventSource его не шлёт).
   xhr.setRequestHeader('Accept', 'text/event-stream');
+  // В браузере Cache-Control не шлём: он не из «безопасных» заголовков и
+  // заставил бы делать CORS-preflight на каждый поток (EventSource его не
+  // шлёт). В React Native CORS нет, а HTTP-кэш у сетевого стека есть
+  // (OkHttp, URLCache) — там без него поток мог бы прийти из кэша.
+  if (isReactNative()) xhr.setRequestHeader('Cache-Control', 'no-cache');
   for (const [name, value] of Object.entries(headers)) {
     // setRequestHeader дописывает к уже заданному значению — Accept
     // приложения (`application/json`) склеился бы с нашим.

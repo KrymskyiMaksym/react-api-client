@@ -154,4 +154,15 @@ describe('useStream', () => {
     expect(state.current?.last).toBeUndefined();
     expect(state.current?.error).toBeNull();
   });
+
+  it('enabled=false на mount не пересоздаёт пустой events', () => {
+    const seen: unknown[] = [];
+    function Probe() {
+      const { events } = stream.useStream({ id: 1 }, { enabled: false });
+      seen.push(events);
+      return null;
+    }
+    render(createElement(Probe));
+    expect(new Set(seen).size).toBe(1);
+  });
 });

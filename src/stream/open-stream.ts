@@ -19,6 +19,12 @@ const DEFAULT_MAX_RETRIES = 5;
  */
 const STABLE_CONNECTION_MS = 10_000;
 
+/** Монотонное время: системные часы могут прыгнуть (NTP, смена времени). */
+const now = (): number =>
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+
 /** 1 с, 2 с, дальше по 5 с. */
 export const defaultRetryDelay = (attempt: number): number =>
   attempt <= 1 ? 1000 : attempt === 2 ? 2000 : 5000;
@@ -272,6 +278,7 @@ export function openStream<TData, RequestParamsType>(
         idleTimer = setTimeout(() => {
           idleTimer = null;
           if (!isCurrent()) return;
+          resetIfStable();
           scheduleRetry(
             new ApiError({
               message: 'Stream idle timeout',
@@ -286,15 +293,22 @@ export function openStream<TData, RequestParamsType>(
       const markOpen = (): void => {
         if (opened) return;
         opened = true;
-        openedAt = Date.now();
+        openedAt = now();
         setStatus('open');
         safely(() => handlers.onOpen?.());
       };
 
-      /** Долго жившее соединение — рабочее: его конец не неудачная попытка. */
+      /**
+       * Долго жившее соединение бесконечной ленты — рабочее: его конец не
+       * неудачная попытка. Потоку с isFinal важен результат, а не время:
+       * там попытки сбрасывает только событие, иначе поток, чей финал
+       * никогда не придёт (задача на сервере упала, а эндпоинт пингует),
+       * переподключался бы вечно вместо ошибки.
+       */
       const resetIfStable = (): void => {
-        if (opened && Date.now() - openedAt >= STABLE_CONNECTION_MS)
+        if (!isFinal && opened && now() - openedAt >= STABLE_CONNECTION_MS) {
           attempt = 0;
+        }
       };
 
       /**

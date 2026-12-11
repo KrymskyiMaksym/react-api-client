@@ -13,6 +13,14 @@ import type {
 
 type Call = { url: string; options: StreamRequestOptions };
 
+/**
+ * Стабильность соединения мерится performance.now(); под jsdom фейковые
+ * таймеры его не подменяют — привязываем к поддельному Date.now().
+ */
+function fakeMonotonicClock(): void {
+  vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+}
+
 /** Транспорт под ручным управлением: тест сам шлёт куски и ошибки. */
 function makeClient() {
   const calls: Call[] = [];
@@ -39,6 +47,7 @@ describe('apiStream.subscribe', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('отдаёт события, на финальной закрывается и пишет в кэш', () => {
@@ -283,6 +292,7 @@ describe('apiStream idleTimeout', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('тишина дольше idleTimeout — обрыв и переподключение с Last-Event-ID', () => {
@@ -327,6 +337,7 @@ describe('apiStream: исправления после ревью', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it('обрыв посреди события: Last-Event-ID — последнего ДОЧИТАННОГО события', () => {
@@ -850,6 +861,7 @@ describe('apiStream: исправления после ревью', () => {
   });
 
   it('тихая лента: сервер закрывает соединение после 10 с пингов — живёт сколько угодно', () => {
+    fakeMonotonicClock();
     const { httpClient, calls, last } = makeClient();
     configureApiClient({ httpClient });
 
@@ -896,5 +908,54 @@ describe('apiStream: исправления после ревью', () => {
     apiStream('/s', { withCredentials: true }).subscribe(undefined, {});
 
     expect(last().options.withCredentials).toBe(true);
+  });
+
+  it('тихий обрыв по idleTimeout после долгого соединения — счётчик сбрасывается', () => {
+    fakeMonotonicClock();
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { idleTimeout: 30_000, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onError },
+    );
+
+    for (let i = 0; i < 8; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      // Пинги 20 с, потом тишина — сеть молча умерла.
+      for (let t = 0; t < 2; t++) {
+        vi.advanceTimersByTime(10_000);
+        last().options.onChunk(': ping\n');
+      }
+      vi.advanceTimersByTime(30_000);
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(9);
+  });
+
+  it('isFinal: долгие соединения без событий не сбрасывают счётчик — ошибка, а не вечность', () => {
+    fakeMonotonicClock();
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/answer', {
+      isFinal: e => e.event === 'answer',
+      maxRetries: 2,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      last().options.onChunk(': ping\n');
+      vi.advanceTimersByTime(60_000);
+      last().options.onComplete();
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).toHaveBeenCalledTimes(1);
   });
 });

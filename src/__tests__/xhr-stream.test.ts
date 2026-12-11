@@ -237,6 +237,29 @@ describe('xhrStream', () => {
     });
     expect(FakeXhr.last.withCredentials).toBe(true);
   });
+
+  it('withCredentials: false не трогает XHR (в RN это отключило бы cookie)', () => {
+    xhrStream('https://api.test/s', {
+      withCredentials: false,
+      onChunk: vi.fn(),
+      onError: vi.fn(),
+      onComplete: vi.fn(),
+    });
+    expect(FakeXhr.last.withCredentials).toBe(false);
+    expect(
+      Object.getOwnPropertyDescriptor(FakeXhr.last, 'withCredentials')?.value,
+    ).toBe(false);
+  });
+
+  it('React Native — шлёт Cache-Control: no-cache, браузер — нет', () => {
+    expect(open().xhr.headers['Cache-Control']).toBeUndefined();
+    vi.stubGlobal('navigator', { product: 'ReactNative' });
+    try {
+      expect(open().xhr.headers['Cache-Control']).toBe('no-cache');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe('toHeaderValue', () => {
@@ -254,6 +277,12 @@ describe('withQuery', () => {
   it('Date — ISO-строкой без кавычек', () => {
     expect(withQuery('/feed', { since: new Date(0) })).toBe(
       '/feed?since=1970-01-01T00%3A00%3A00.000Z',
+    );
+  });
+
+  it('невалидная Date пропускается, а не роняет поток', () => {
+    expect(withQuery('/feed', { since: new Date(Number.NaN), q: 1 })).toBe(
+      '/feed?q=1',
     );
   });
 });

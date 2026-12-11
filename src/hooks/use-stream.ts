@@ -50,13 +50,13 @@ export function createUseStream<TData, RequestParamsType>(
       if (!enabled) {
         // Поток не идёт — и старые события / ошибка ему не принадлежат.
         setStatus('idle');
-        setEvents([]);
+        setEvents(prev => (prev.length === 0 ? prev : []));
         setLast(undefined);
         setError(null);
         return;
       }
 
-      setEvents([]);
+      setEvents(prev => (prev.length === 0 ? prev : []));
       setLast(undefined);
       setError(null);
 
