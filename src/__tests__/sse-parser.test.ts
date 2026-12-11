@@ -116,4 +116,29 @@ describe('SseParser', () => {
       ['1', false],
     ]);
   });
+
+  it('длинная строка многими кусками — линейно', () => {
+    const parser = new SseParser();
+    const piece = 'x'.repeat(1000);
+    const started = Date.now();
+    expect(parser.push('data: ')).toEqual([]);
+    for (let i = 0; i < 2000; i++) expect(parser.push(piece)).toEqual([]);
+    const messages = parser.push('\n\n');
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(messages[0]?.data).toHaveLength(2_000_000);
+  });
+
+  it('хвост на \\r и следующий кусок без перевода строки — событие сразу', () => {
+    const parser = new SseParser();
+    expect(parser.push('data: y\r\r')).toEqual([]);
+    expect(parser.push(': ping')).toMatchObject([{ data: 'y' }]);
+  });
+
+  it('end() дочитывает пустую строку на \\r после накопленных кусков', () => {
+    const parser = new SseParser();
+    expect(parser.push('data: ')).toEqual([]);
+    expect(parser.push('q')).toEqual([]);
+    expect(parser.push('\n\r')).toEqual([]);
+    expect(parser.end()).toMatchObject([{ data: 'q' }]);
+  });
 });

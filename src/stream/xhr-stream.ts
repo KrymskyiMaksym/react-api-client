@@ -29,10 +29,12 @@ export function withQuery(
 }
 
 /**
- * Значение заголовка — только ISO-8859-1: XHR кидает TypeError на
- * кириллице и эмодзи. Такие значения (например, `id:` события с
- * кириллицей в `Last-Event-ID`) шлём байтами UTF-8 — ровно то, что
- * отправил бы нативный EventSource.
+ * Браузерный XHR принимает в заголовке только ISO-8859-1 и кидает
+ * TypeError на кириллице и эмодзи. Такие значения (например, `id:` с
+ * кириллицей в `Last-Event-ID`) шлём строкой байтов UTF-8 — ровно то, что
+ * отправил бы нативный EventSource. Только для браузера: React Native
+ * принимает строку как есть и кодирует её сам — там это задвоило бы
+ * кодирование.
  */
 export function toHeaderValue(value: string): string {
   // eslint-disable-next-line no-control-regex
@@ -111,7 +113,13 @@ export function xhrStream(url: string, options: StreamRequestOptions): void {
   xhr.setRequestHeader('Accept', 'text/event-stream');
   xhr.setRequestHeader('Cache-Control', 'no-cache');
   for (const [name, value] of Object.entries(headers)) {
-    xhr.setRequestHeader(name, toHeaderValue(value));
+    try {
+      // React Native принимает не-латиницу и сам кодирует её в UTF-8.
+      xhr.setRequestHeader(name, value);
+    } catch {
+      // Браузер не принимает не-ISO-8859-1 — шлём байты UTF-8, как EventSource.
+      xhr.setRequestHeader(name, toHeaderValue(value));
+    }
   }
 
   // Обработчик readystatechange обязателен до send(): без него React Native

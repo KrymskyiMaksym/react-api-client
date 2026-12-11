@@ -29,7 +29,16 @@ class FakeXhr {
     this.readyState = 1;
   }
 
+  /** true — ведёт себя как браузер: не-ISO-8859-1 в заголовке = TypeError. */
+  static strictHeaders = false;
+
   setRequestHeader(name: string, value: string) {
+    if (
+      FakeXhr.strictHeaders &&
+      [...value].some(ch => ch.charCodeAt(0) > 0xff)
+    ) {
+      throw new TypeError('Invalid header value');
+    }
     this.headers[name] = value;
   }
 
@@ -193,11 +202,19 @@ describe('xhrStream', () => {
     expect(handlers.onError).toHaveBeenCalledWith({ status: 0 });
   });
 
-  it('Last-Event-ID с кириллицей — байтами UTF-8, без исключения', () => {
+  it('Last-Event-ID с кириллицей: React Native — строкой как есть', () => {
     const { xhr } = open({ 'Last-Event-ID': 'заказ-1' });
-    expect(xhr.headers['Last-Event-ID']).toBe(toHeaderValue('заказ-1'));
-    const sent = xhr.headers['Last-Event-ID']!;
-    expect([...sent].every(ch => ch.charCodeAt(0) <= 0xff)).toBe(true);
+    expect(xhr.headers['Last-Event-ID']).toBe('заказ-1');
+  });
+
+  it('Last-Event-ID с кириллицей: браузер — байтами UTF-8', () => {
+    FakeXhr.strictHeaders = true;
+    try {
+      const { xhr } = open({ 'Last-Event-ID': 'заказ-1' });
+      expect(xhr.headers['Last-Event-ID']).toBe(toHeaderValue('заказ-1'));
+    } finally {
+      FakeXhr.strictHeaders = false;
+    }
   });
 });
 

@@ -63,20 +63,28 @@ function toStreamError(error: StreamTransportError): ApiError {
 }
 
 /**
- * Ошибка в коде потребителя (колбэк, `cacheTo`) не должна ломать
- * состояние потока: глотаем её здесь и отдаём платформе асинхронно —
- * она всплывёт в консоли / red-box, как обычное исключение.
+ * Ошибка в коде потребителя (колбэк, `cacheTo`, адаптер) не должна ломать
+ * состояние потока и не должна валить приложение: сообщаем о ней
+ * нефатально и идём дальше. Не перебрасываем из setTimeout — в release
+ * React Native необработанное исключение таймера фатально.
  */
 function reportError(error: unknown): void {
-  const report = (globalThis as { reportError?: (e: unknown) => void })
-    .reportError;
-  if (typeof report === 'function') {
-    report(error);
-    return;
+  const g = globalThis as {
+    reportError?: (e: unknown) => void;
+    ErrorUtils?: { reportError?: (e: unknown) => void };
+  };
+  try {
+    if (typeof g.reportError === 'function') {
+      g.reportError(error);
+    } else if (typeof g.ErrorUtils?.reportError === 'function') {
+      // React Native: нефатально — red-box в dev, лог в release.
+      g.ErrorUtils.reportError(error);
+    } else {
+      console.error(error);
+    }
+  } catch {
+    // Репортер сам упал — поток важнее.
   }
-  setTimeout(() => {
-    throw error;
-  }, 0);
 }
 
 function safely(fn: () => void): void {
@@ -237,6 +245,7 @@ export function openStream<TData, RequestParamsType>(
 
       let opened = false;
       let noContent = false;
+      let firstEvent = true;
       const isCurrent = (): boolean => !stopped && controller === current;
 
       const headers: Record<string, string> = {};
@@ -282,14 +291,17 @@ export function openStream<TData, RequestParamsType>(
           if (!isCurrent()) return false;
           const event = toEvent<TData>(message);
 
-          // Поток продвинулся — счётчик попыток с нуля. Событие с тем же id,
-          // что мы прислали в Last-Event-ID, — повтор старого, не прогресс:
-          // иначе сервер, что шлёт его и рвёт соединение, держал бы клиент в
-          // вечных переподключениях. В потоке без id прогресс — любое событие.
-          const progressed = message.hasOwnId
-            ? event.id !== resumeId
-            : resumeId === undefined;
-          if (progressed) attempt = 0;
+          // Поток продвинулся — счётчик попыток с нуля. Не прогресс лишь
+          // точный повтор: первое событие соединения со своим id, равным
+          // присланному Last-Event-ID, — иначе сервер, что шлёт его и рвёт
+          // соединение, держал бы клиент в вечных переподключениях.
+          const replay =
+            firstEvent &&
+            message.hasOwnId &&
+            resumeId !== undefined &&
+            event.id === resumeId;
+          firstEvent = false;
+          if (!replay) attempt = 0;
 
           safely(() => handlers.onEvent?.(event));
           // Потребитель мог закрыть поток прямо в onEvent.
@@ -370,16 +382,18 @@ export function openStream<TData, RequestParamsType>(
             );
             return;
           }
-          if (noContent || !isFinal) {
-            // Поток без isFinal (или 204 без него): штатный конец и есть конец.
+          if (noContent) {
+            // 204 без isFinal — сервер штатно завершил поток.
             stop();
             setStatus('done');
             return;
           }
-          // Сервер закрыл поток до финального события — продолжаем с Last-Event-ID.
+          // Сервер закрыл соединение: до финального события — или поток без
+          // isFinal (бесконечная лента, как у EventSource). Продолжаем с
+          // Last-Event-ID; конец потока — 204 или close().
           scheduleRetry(
             new ApiError({
-              message: 'Stream closed before the final event',
+              message: 'Stream closed by the server',
               status: 0,
               isNetworkError: true,
             }),

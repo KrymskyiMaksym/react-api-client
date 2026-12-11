@@ -43,7 +43,14 @@ export class SseParser {
   /** Последний `retry:` в миллисекундах. */
   retry: number | undefined;
 
+  /** Недоразобранный хвост — с последнего конца строки. */
   private buffer = '';
+  /**
+   * Куски без конца строки, ещё не приклеенные к buffer. Склеиваем один
+   * раз, когда придёт конец строки: длинная строка многими кусками иначе
+   * копировалась бы целиком на каждом куске (квадратично на Hermes).
+   */
+  private pending: string[] = [];
   private data: string[] = [];
   private event = '';
   /** «Last event ID buffer» спецификации: переживает события и переподключения. */
@@ -60,6 +67,7 @@ export class SseParser {
    */
   reset(): void {
     this.buffer = '';
+    this.pending = [];
     this.data = [];
     this.event = '';
     this.idBuffer = this.lastEventId;
@@ -73,15 +81,25 @@ export class SseParser {
       // Спецификация: BOM в начале потока срезается.
       if (chunk.charCodeAt(0) === 0xfeff) chunk = chunk.slice(1);
     }
-    this.buffer += chunk;
+    if (chunk === '') return [];
 
+    // Нет конца строки — просто копим. Исключение: хвост на `\r` — тогда
+    // этот кусок решает, был ли то `\r\n` или одиночный `\r`.
+    const hasBreak = chunk.includes('\n') || chunk.includes('\r');
+    if (
+      !hasBreak &&
+      !(this.pending.length === 0 && this.buffer.endsWith('\r'))
+    ) {
+      this.pending.push(chunk);
+      return [];
+    }
+
+    const buffer = this.drain() + chunk;
     const messages: SseMessage[] = [];
-    const buffer = this.buffer;
     const lineEnd = /\r\n|\r|\n/g;
     let pos = 0;
 
-    // Идём по индексу и режем остаток один раз в конце: копировать весь
-    // буфер на каждой строке на Hermes квадратично.
+    // Идём по индексу и режем остаток один раз в конце.
     for (;;) {
       lineEnd.lastIndex = pos;
       const match = lineEnd.exec(buffer);
@@ -100,11 +118,20 @@ export class SseParser {
     return messages;
   }
 
+  /** buffer + накопленные куски, одной склейкой. */
+  private drain(): string {
+    if (this.pending.length === 0) return this.buffer;
+    const joined = this.buffer + this.pending.join('');
+    this.pending = [];
+    return joined;
+  }
+
   /**
    * Соединение закрыто: хвостовой `\r` уже точно конец строки. Событие
    * без завершающей пустой строки по спецификации отбрасывается.
    */
   end(): SseMessage[] {
+    this.buffer = this.drain();
     if (!this.buffer.endsWith('\r')) return [];
     const line = this.buffer.slice(0, -1);
     this.buffer = '';

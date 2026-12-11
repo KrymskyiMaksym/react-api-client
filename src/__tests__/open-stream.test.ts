@@ -114,7 +114,7 @@ describe('apiStream.subscribe', () => {
     expect(calls).toHaveLength(2);
   });
 
-  it('без isFinal конец потока — это done', () => {
+  it('без isFinal закрытие сервером — переподключение, как у EventSource', () => {
     const { httpClient, calls, last } = makeClient();
     configureApiClient({ httpClient });
 
@@ -122,11 +122,13 @@ describe('apiStream.subscribe', () => {
     apiStream('/s').subscribe(undefined, {
       onStatusChange: s => statuses.push(s),
     });
+    last().options.onChunk('id: 1\ndata: a\n\n');
     last().options.onComplete();
-    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(1000);
 
-    expect(statuses.at(-1)).toBe('done');
-    expect(calls).toHaveLength(1);
+    expect(statuses).toContain('reconnecting');
+    expect(calls).toHaveLength(2);
+    expect(last().options.headers).toEqual({ 'Last-Event-ID': '1' });
   });
 
   it('уважает retry: сервера вместо своей паузы', () => {
@@ -759,5 +761,91 @@ describe('apiStream: исправления после ревью', () => {
     expect((onError.mock.calls[0]![0] as ApiError).message).toMatch(
       /not configured/,
     );
+  });
+
+  it('события без своего id после переподключения — прогресс', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/s', {
+      isFinal: () => false,
+      maxRetries: 1,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    last().options.onChunk('id: 7\nevent: step\ndata: s\n\n');
+    for (let i = 0; i < 4; i++) {
+      last().options.onError({ status: 0 });
+      vi.advanceTimersByTime(10);
+      // Токены без id после возобновления с Last-Event-ID: 7.
+      last().options.onChunk('event: token\ndata: t\n\n');
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(5);
+  });
+
+  it('точный повтор не прогресс, но следующие события того же соединения — да', () => {
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/s', {
+      isFinal: () => false,
+      maxRetries: 1,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    // Постоянный id на каждом событии (id беседы).
+    last().options.onChunk('id: c1\ndata: a\n\n');
+    for (let i = 0; i < 3; i++) {
+      last().options.onError({ status: 0 });
+      vi.advanceTimersByTime(10);
+      last().options.onChunk('id: c1\ndata: a\n\nid: c1\ndata: b\n\n');
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(4);
+  });
+
+  it('ошибка колбэка в React Native — через ErrorUtils, без падения из таймера', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    const rnReport = vi.fn();
+    vi.stubGlobal('reportError', undefined);
+    vi.stubGlobal('ErrorUtils', { reportError: rnReport });
+
+    apiStream('/s').subscribe(undefined, {
+      onEvent: () => {
+        throw new Error('boom');
+      },
+    });
+    last().options.onChunk('data: a\n\n');
+    expect(() => vi.runOnlyPendingTimers()).not.toThrow();
+
+    expect(rnReport).toHaveBeenCalledWith(new Error('boom'));
+    vi.unstubAllGlobals();
+  });
+
+  it('без reportError и ErrorUtils — console.error, без исключений', () => {
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+    vi.stubGlobal('reportError', undefined);
+    const consoleError = vi
+      .spyOn(console, 'error')
+      .mockImplementation(() => {});
+
+    apiStream('/s').subscribe(undefined, {
+      onEvent: () => {
+        throw new Error('boom');
+      },
+    });
+    last().options.onChunk('data: a\n\n');
+    expect(() => vi.runOnlyPendingTimers()).not.toThrow();
+
+    expect(consoleError).toHaveBeenCalledWith(new Error('boom'));
+    consoleError.mockRestore();
+    vi.unstubAllGlobals();
   });
 });

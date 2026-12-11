@@ -333,7 +333,7 @@ export type ApiStreamOptions<TData, RequestParamsType> = {
   isFinal?: (event: StreamEvent<TData>) => boolean;
   /**
    * Положить финальное событие в кэш — тогда обычный `useFetch` того же
-   * ресурсу одразу бачить результат.
+   * ресурса сразу видит результат.
    */
   cacheTo?: {
     key: (params: RequestParamsType) => readonly unknown[];
@@ -377,7 +377,11 @@ export type UseStreamOptions<TData> = {
 };
 
 export type UseStreamResult<TData> = {
-  /** События с момента открытия (без дублей после переподключения), не больше `keepEvents`. */
+  /**
+   * События с момента открытия, не больше `keepEvents`. Повторы после
+   * переподключения клиент не отбрасывает: если сервер игнорирует
+   * `Last-Event-ID`, они сюда попадут.
+   */
   events: StreamEvent<TData>[];
   /** Последнее событие. */
   last: StreamEvent<TData> | undefined;
