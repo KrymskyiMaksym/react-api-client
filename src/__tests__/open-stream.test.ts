@@ -1020,4 +1020,51 @@ describe('apiStream: исправления после ревью', () => {
 
     expect(onError).toHaveBeenCalledTimes(1);
   });
+
+  it('с idleTimeout: прокси рвёт молчащее соединение раньше нашего таймера — всё равно неудача', () => {
+    fakeMonotonicClock();
+    const { httpClient, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', {
+      idleTimeout: 90_000,
+      maxRetries: 2,
+      retryDelay: () => 10,
+    }).subscribe(undefined, { onError });
+
+    for (let i = 0; i < 3; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      vi.advanceTimersByTime(60_000);
+      last().options.onError({ status: 0 });
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it('с idleTimeout: пинги 20 с и закрытие сервером — стабильно', () => {
+    fakeMonotonicClock();
+    const { httpClient, calls, last } = makeClient();
+    configureApiClient({ httpClient });
+
+    const onError = vi.fn();
+    apiStream('/feed', { idleTimeout: 30_000, retryDelay: () => 10 }).subscribe(
+      undefined,
+      { onError },
+    );
+
+    for (let i = 0; i < 8; i++) {
+      last().options.onOpen?.(200, 'text/event-stream');
+      for (let t = 0; t < 2; t++) {
+        vi.advanceTimersByTime(10_000);
+        last().options.onChunk(': ping\n');
+      }
+      last().options.onComplete();
+      vi.advanceTimersByTime(10);
+    }
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(9);
+  });
 });

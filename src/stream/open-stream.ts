@@ -305,6 +305,17 @@ export function openStream<TData, RequestParamsType>(
       };
 
       /**
+       * Закрытие или ошибка — весть от сети: соединение жило до неё. Но если
+       * задан idleTimeout, потребитель сказал «тишина = смерть»: тогда
+       * активность — только данные. Иначе соединение, отдавшее заголовки и
+       * замолчавшее, считалось бы стабильным, стоит таймауту прокси или
+       * сетевого стека сработать раньше нашего.
+       */
+      const noteEndOfConnection = (): void => {
+        if (idleTimeout === undefined) lastActivityAt = now();
+      };
+
+      /**
        * Соединение бесконечной ленты, по которому данные (хоть пинги) шли
        * 10 с и дольше, — рабочее: его конец не неудачная попытка. Меряем
        * до последнего байта: иначе соединение, отдавшее заголовки и
@@ -404,9 +415,7 @@ export function openStream<TData, RequestParamsType>(
             return;
           }
           if (isRetriable(error.status)) {
-            // Ошибка — весть от сети: соединение жило до неё. Активность не
-            // обновляет только наш таймер тишины (там сеть молчала).
-            lastActivityAt = now();
+            noteEndOfConnection();
             resetIfStable();
             scheduleRetry(apiError);
           } else {
@@ -438,8 +447,7 @@ export function openStream<TData, RequestParamsType>(
           // Сервер закрыл соединение: до финального события — или поток без
           // isFinal (бесконечная лента, как у EventSource). Продолжаем с
           // Last-Event-ID; конец потока — 204 или close().
-          // Штатное закрытие — тоже весть от сервера: соединение жило до него.
-          lastActivityAt = now();
+          noteEndOfConnection();
           resetIfStable();
           scheduleRetry(
             new ApiError({
